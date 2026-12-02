@@ -1,0 +1,32 @@
+[package]
+name = "xlcraft"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Fast, pure-Rust Excel workbooks: read .xlsx, write new ones, and edit existing ones in place without losing anything Excel put there."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Ryan-Sayer/xlcraft"
+readme = "README.md"
+keywords = ["excel", "xlsx", "spreadsheet", "reader", "writer"]
+categories = ["parser-implementations", "encoding"]
+exclude = ["tests/private/*"]
+
+[dependencies]
+crc32fast = "1.5.0"
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
+memchr = "2.7.4"
+thiserror = "2.0.12"
+
+[dev-dependencies]
+calamine = "0.38.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

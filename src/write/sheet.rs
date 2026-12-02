@@ -1,0 +1,1083 @@
+//! A worksheet being written.
+
+use std::collections::HashMap;
+
+use super::format::{Format, FormatId};
+use crate::cell::{Area, MAX_COL, MAX_ROW, push_cell_name, push_u32};
+use crate::error::{Error, Result};
+use crate::read::format_number;
+use crate::xml::{escape_into, escape_plain_into};
+
+/// Text kept once per sheet, however many cells repeat it.
+#[derive(Default)]
+pub(crate) struct Interner {
+    pub items: Vec<Box<str>>,
+    map: HashMap<Box<str>, u32>,
+}
+
+impl Interner {
+    pub fn id(&mut self, text: &str) -> u32 {
+        if let Some(&id) = self.map.get(text) {
+            return id;
+        }
+        let id = self.items.len() as u32;
+        let boxed: Box<str> = text.into();
+        self.items.push(boxed.clone());
+        self.map.insert(boxed, id);
+        id
+    }
+}
+
+/// A formula's last result, which Excel shows until it recalculates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Cached {
+    None,
+    Number(f64),
+    Text(u32),
+    Bool(bool),
+    Error(u8),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Data {
+    Number(f64),
+    Text(u32),
+    Bool(bool),
+    Blank,
+    Error(u8),
+    Formula { id: u32, cached: Cached, dynamic: bool },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CellRec {
+    pub row: u32,
+    pub col: u16,
+    pub style: u32,
+    pub data: Data,
+}
+
+/// A value to write into a cell.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CellValue<'a> {
+    /// A number.
+    Number(f64),
+    /// Text.
+    Text(&'a str),
+    /// TRUE or FALSE.
+    Bool(bool),
+    /// A date or time as an Excel serial number (see [`crate::date::serial`]); give the cell a date format.
+    Date(f64),
+    /// An error such as `#N/A`.
+    Error(&'a str),
+    /// Nothing, but the cell keeps its format.
+    Blank,
+}
+
+impl From<f64> for CellValue<'_> {
+    fn from(n: f64) -> Self {
+        CellValue::Number(n)
+    }
+}
+impl From<i64> for CellValue<'_> {
+    fn from(n: i64) -> Self {
+        CellValue::Number(n as f64)
+    }
+}
+impl From<i32> for CellValue<'_> {
+    fn from(n: i32) -> Self {
+        CellValue::Number(n as f64)
+    }
+}
+impl From<u32> for CellValue<'_> {
+    fn from(n: u32) -> Self {
+        CellValue::Number(n as f64)
+    }
+}
+impl<'a> From<&'a str> for CellValue<'a> {
+    fn from(s: &'a str) -> Self {
+        CellValue::Text(s)
+    }
+}
+impl<'a> From<&'a String> for CellValue<'a> {
+    fn from(s: &'a String) -> Self {
+        CellValue::Text(s)
+    }
+}
+impl From<bool> for CellValue<'_> {
+    fn from(b: bool) -> Self {
+        CellValue::Bool(b)
+    }
+}
+impl<'a, T: Into<CellValue<'a>>> From<Option<T>> for CellValue<'a> {
+    fn from(v: Option<T>) -> Self {
+        v.map_or(CellValue::Blank, Into::into)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ColInfo {
+    pub first: u16,
+    pub last: u16,
+    pub width: Option<f64>,
+    pub style: Option<u32>,
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RowInfo {
+    pub height: Option<f64>,
+    pub hidden: bool,
+    pub style: Option<u32>,
+}
+
+/// A table on a sheet (Insert › Table).
+#[derive(Debug, Clone)]
+pub struct Table {
+    pub(crate) name: String,
+    pub(crate) area: Area,
+    pub(crate) columns: Vec<TableColumn>,
+    pub(crate) style: String,
+    pub(crate) autofilter: bool,
+    pub(crate) banded_rows: bool,
+}
+
+/// A column of a [`Table`].
+#[derive(Debug, Clone)]
+pub struct TableColumn {
+    pub(crate) header: String,
+    pub(crate) formula: Option<String>,
+    pub(crate) format: Option<FormatId>,
+}
+
+impl TableColumn {
+    /// A column with a heading.
+    pub fn new(header: &str) -> Self {
+        TableColumn { header: header.to_string(), formula: None, format: None }
+    }
+
+    /// A calculated column: every row takes this formula (as typed in Excel, `[@Column]` allowed).
+    /// Rows you write a value into keep that value, as an override.
+    pub fn formula(mut self, formula: &str) -> Self {
+        self.formula = Some(formula.to_string());
+        self
+    }
+
+    /// The format of the column's cells, which new rows typed into the table also take.
+    pub fn format(mut self, format: FormatId) -> Self {
+        self.format = Some(format);
+        self
+    }
+}
+
+impl Table {
+    /// A table covering `area`, its first row the headings, with Excel's default blue style.
+    pub fn new(name: &str, area: Area, columns: Vec<TableColumn>) -> Self {
+        Table { name: name.to_string(), area, columns, style: "TableStyleMedium2".into(), autofilter: true, banded_rows: true }
+    }
+
+    /// One of Excel's table style names, such as `TableStyleMedium2` or `TableStyleLight9`.
+    pub fn style(mut self, style: &str) -> Self {
+        self.style = style.replace(' ', "");
+        self
+    }
+
+    /// Hide the filter buttons in the header row.
+    pub fn without_filter(mut self) -> Self {
+        self.autofilter = false;
+        self
+    }
+}
+
+/// When a conditional format applies.
+#[derive(Debug, Clone)]
+pub enum Rule {
+    /// When the formula (relative to the top-left cell of the range) is true.
+    Expression(String),
+    /// When the cell compares with a value or formula: operator is one of `greaterThan`, `lessThan`,
+    /// `equal`, `notEqual`, `greaterThanOrEqual`, `lessThanOrEqual`, `between`, `notBetween`.
+    CellIs(&'static str, String, Option<String>),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ConditionalFormat {
+    pub areas: Vec<Area>,
+    pub rule: Rule,
+    pub format: Format,
+    pub stop: bool,
+}
+
+/// What a data validation allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DvKind {
+    List,
+    Date,
+    Whole,
+    Decimal,
+    TextLength,
+    Custom,
+}
+
+/// A data validation rule (Data › Data Validation): a dropdown list or limits on what may be typed.
+#[derive(Debug, Clone)]
+pub struct DataValidation {
+    areas: Vec<Area>,
+    kind: DvKind,
+    operator: Option<&'static str>,
+    formula1: String,
+    formula2: Option<String>,
+    error_style: &'static str,
+    error: Option<(String, String)>,
+    input: Option<(String, String)>,
+    dropdown: bool,
+}
+
+impl DataValidation {
+    fn new(area: Area, kind: DvKind, operator: Option<&'static str>, formula1: String, formula2: Option<String>) -> Self {
+        DataValidation {
+            areas: vec![area],
+            kind,
+            operator,
+            formula1,
+            formula2,
+            error_style: "stop",
+            error: None,
+            input: None,
+            dropdown: true,
+        }
+    }
+
+    /// A dropdown whose choices come from a range or name, such as `=SubAgencyList`.
+    pub fn list_from(area: Area, source: &str) -> Self {
+        Self::new(area, DvKind::List, None, crate::formula::to_file(source, None).text, None)
+    }
+
+    /// A dropdown of fixed choices.
+    pub fn list_of(area: Area, choices: &[&str]) -> Self {
+        let joined = choices.join(",").replace('"', "\"\"");
+        Self::new(area, DvKind::List, None, format!("\"{joined}\""), None)
+    }
+
+    /// A date compared with a serial number: operator as in [`Rule::CellIs`].
+    pub fn date(area: Area, operator: &'static str, serial: f64) -> Self {
+        Self::new(area, DvKind::Date, Some(operator), format_number(serial), None)
+    }
+
+    /// A date between two serial numbers.
+    pub fn date_between(area: Area, first: f64, last: f64) -> Self {
+        Self::new(area, DvKind::Date, Some("between"), format_number(first), Some(format_number(last)))
+    }
+
+    /// A whole number compared with a value.
+    pub fn whole(area: Area, operator: &'static str, value: f64) -> Self {
+        Self::new(area, DvKind::Whole, Some(operator), format_number(value), None)
+    }
+
+    /// A decimal number compared with a value.
+    pub fn decimal(area: Area, operator: &'static str, value: f64) -> Self {
+        Self::new(area, DvKind::Decimal, Some(operator), format_number(value), None)
+    }
+
+    /// Text no longer than `max` characters.
+    pub fn text_up_to(area: Area, max: u32) -> Self {
+        Self::new(area, DvKind::TextLength, Some("lessThanOrEqual"), max.to_string(), None)
+    }
+
+    /// Anything that makes the formula true.
+    pub fn custom(area: Area, formula: &str) -> Self {
+        Self::new(area, DvKind::Custom, None, crate::formula::to_file(formula, None).text, None)
+    }
+
+    /// Warn about a value that breaks the rule, but let the person keep it.
+    pub fn warning(mut self) -> Self {
+        self.error_style = "warning";
+        self
+    }
+
+    /// Only tell the person; never block.
+    pub fn information(mut self) -> Self {
+        self.error_style = "information";
+        self
+    }
+
+    /// The message shown when a value breaks the rule.
+    pub fn error_message(mut self, title: &str, message: &str) -> Self {
+        self.error = Some((title.to_string(), message.to_string()));
+        self
+    }
+
+    /// The hint shown when the cell is selected.
+    pub fn input_message(mut self, title: &str, message: &str) -> Self {
+        self.input = Some((title.to_string(), message.to_string()));
+        self
+    }
+
+    /// Hide the dropdown arrow of a list.
+    pub fn without_dropdown(mut self) -> Self {
+        self.dropdown = false;
+        self
+    }
+}
+
+/// A worksheet in a [`super::Workbook`]. Write cells in any order; rows are sorted when saving.
+pub struct Worksheet {
+    pub(crate) name: String,
+    pub(crate) cells: Vec<CellRec>,
+    pub(crate) texts: Interner,
+    pub(crate) results: Interner,
+    pub(crate) formulas: Interner,
+    pub(crate) cols: Vec<ColInfo>,
+    pub(crate) rows: HashMap<u32, RowInfo>,
+    pub(crate) freeze: Option<(u32, u16)>,
+    pub(crate) zoom: Option<u16>,
+    pub(crate) tab_color: Option<super::Color>,
+    pub(crate) hidden: bool,
+    pub(crate) tables: Vec<Table>,
+    pub(crate) conditional: Vec<ConditionalFormat>,
+    pub(crate) validations: Vec<DataValidation>,
+    pub(crate) merges: Vec<Area>,
+    pub(crate) gridlines: bool,
+}
+
+fn check(row: u32, col: u16) -> Result<()> {
+    if row > MAX_ROW || col > MAX_COL {
+        return Err(Error::Invalid(format!("row {row}, column {col} is beyond Excel's last cell")));
+    }
+    Ok(())
+}
+
+impl Worksheet {
+    pub(crate) fn new(name: String) -> Self {
+        Worksheet {
+            name,
+            cells: Vec::new(),
+            texts: Interner::default(),
+            results: Interner::default(),
+            formulas: Interner::default(),
+            cols: Vec::new(),
+            rows: HashMap::new(),
+            freeze: None,
+            zoom: None,
+            tab_color: None,
+            hidden: false,
+            tables: Vec::new(),
+            conditional: Vec::new(),
+            validations: Vec::new(),
+            merges: Vec::new(),
+            gridlines: true,
+        }
+    }
+
+    /// The sheet's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn push(&mut self, row: u32, col: u16, style: Option<FormatId>, data: Data) -> Result<()> {
+        check(row, col)?;
+        self.cells.push(CellRec { row, col, style: style.map_or(0, |f| f.0), data });
+        Ok(())
+    }
+
+    /// Writes a value (zero-based row and column). A later write to the same cell wins.
+    pub fn write<'a>(&mut self, row: u32, col: u16, value: impl Into<CellValue<'a>>, format: Option<FormatId>) -> Result<&mut Self> {
+        let data = match value.into() {
+            CellValue::Number(n) | CellValue::Date(n) => {
+                if !n.is_finite() {
+                    return Err(Error::Invalid(format!("{n} cannot be stored in a cell")));
+                }
+                Data::Number(n)
+            }
+            // Empty text is a blank cell (Excel never stores an empty string in a cell).
+            CellValue::Text("") => Data::Blank,
+            CellValue::Text(s) => {
+                if s.chars().count() > 32_767 {
+                    return Err(Error::Invalid("text over 32,767 characters".into()));
+                }
+                Data::Text(self.texts.id(s))
+            }
+            CellValue::Bool(b) => Data::Bool(b),
+            CellValue::Error(e) => Data::Error(crate::read::error_code(e)),
+            CellValue::Blank => Data::Blank,
+        };
+        self.push(row, col, format, data)?;
+        Ok(self)
+    }
+
+    /// Writes a value at an `A1` address.
+    pub fn write_at<'a>(&mut self, cell: &str, value: impl Into<CellValue<'a>>, format: Option<FormatId>) -> Result<&mut Self> {
+        let (r, c) = crate::cell::parse_cell(cell)?;
+        self.write(r, c, value, format)
+    }
+
+    /// Writes a formula as you would type it in Excel (`=SUM(A1:A9)`, `=XLOOKUP([@Broker],…)`,
+    /// `=F5#`). `cached` is the result Excel shows until it recalculates; the workbook asks Excel to
+    /// recalculate when it opens, so it may be `CellValue::Blank`. Formulas whose functions return
+    /// arrays (FILTER, XLOOKUP, GROUPBY, …) become dynamic arrays that spill.
+    pub fn formula<'a>(
+        &mut self,
+        row: u32,
+        col: u16,
+        formula: &str,
+        format: Option<FormatId>,
+        cached: impl Into<CellValue<'a>>,
+    ) -> Result<&mut Self> {
+        let cached = match cached.into() {
+            CellValue::Number(n) | CellValue::Date(n) => Cached::Number(n),
+            CellValue::Text(s) => Cached::Text(self.results.id(s)),
+            CellValue::Bool(b) => Cached::Bool(b),
+            CellValue::Error(e) => Cached::Error(crate::read::error_code(e)),
+            CellValue::Blank => Cached::None,
+        };
+        let id = self.formulas.id(formula);
+        self.push(row, col, format, Data::Formula { id, cached, dynamic: false })?;
+        Ok(self)
+    }
+
+    /// Writes a formula at an `A1` address.
+    pub fn formula_at<'a>(
+        &mut self,
+        cell: &str,
+        formula: &str,
+        format: Option<FormatId>,
+        cached: impl Into<CellValue<'a>>,
+    ) -> Result<&mut Self> {
+        let (r, c) = crate::cell::parse_cell(cell)?;
+        self.formula(r, c, formula, format, cached)
+    }
+
+    /// Writes a formula that always spills as a dynamic array, even if none of its functions is one
+    /// Excel marks as returning arrays (`=MMULT(…)`, `=A1:A9*2`).
+    pub fn dynamic_formula(&mut self, row: u32, col: u16, formula: &str, format: Option<FormatId>) -> Result<&mut Self> {
+        let id = self.formulas.id(formula);
+        self.push(row, col, format, Data::Formula { id, cached: Cached::None, dynamic: true })?;
+        Ok(self)
+    }
+
+    /// Sets the width (in characters, as Excel's column width box) of columns `first..=last`.
+    pub fn set_column_width(&mut self, first: u16, last: u16, width: f64) -> &mut Self {
+        self.col_info(first, last).width = Some(width);
+        self
+    }
+
+    /// Gives columns `first..=last` a format for their empty cells (and cells written without one).
+    pub fn set_column_format(&mut self, first: u16, last: u16, format: FormatId) -> &mut Self {
+        self.col_info(first, last).style = Some(format.0);
+        self
+    }
+
+    /// Hides columns `first..=last`.
+    pub fn hide_columns(&mut self, first: u16, last: u16) -> &mut Self {
+        self.col_info(first, last).hidden = true;
+        self
+    }
+
+    fn col_info(&mut self, first: u16, last: u16) -> &mut ColInfo {
+        let (first, last) = (first.min(last), first.max(last));
+        if let Some(i) = self.cols.iter().position(|c| c.first == first && c.last == last) {
+            return &mut self.cols[i];
+        }
+        // Split any overlapping spans so each column has one entry.
+        let mut out: Vec<ColInfo> = Vec::new();
+        for c in self.cols.drain(..) {
+            if c.last < first || c.first > last {
+                out.push(c);
+                continue;
+            }
+            if c.first < first {
+                out.push(ColInfo { last: first - 1, ..c.clone() });
+            }
+            if c.last > last {
+                out.push(ColInfo { first: last + 1, ..c.clone() });
+            }
+            // the overlapped middle keeps its settings under the new span
+            out.push(ColInfo { first: c.first.max(first), last: c.last.min(last), ..c });
+        }
+        out.sort_by_key(|c| c.first);
+        // merge the middle pieces into one span covering first..=last
+        let mut merged = ColInfo { first, last, ..Default::default() };
+        out.retain(|c| {
+            if c.first >= first && c.last <= last {
+                merged.width = merged.width.or(c.width);
+                merged.style = merged.style.or(c.style);
+                merged.hidden |= c.hidden;
+                false
+            } else {
+                true
+            }
+        });
+        out.push(merged);
+        out.sort_by_key(|c| c.first);
+        self.cols = out;
+        let i = self.cols.iter().position(|c| c.first == first && c.last == last).expect("just added");
+        &mut self.cols[i]
+    }
+
+    /// Sets a row's height in points.
+    pub fn set_row_height(&mut self, row: u32, points: f64) -> &mut Self {
+        self.rows.entry(row).or_default().height = Some(points);
+        self
+    }
+
+    /// Hides a row.
+    pub fn hide_row(&mut self, row: u32) -> &mut Self {
+        self.rows.entry(row).or_default().hidden = true;
+        self
+    }
+
+    /// Freezes the rows above `row` and the columns left of `col` (Excel's Freeze Panes at that cell).
+    pub fn freeze_panes(&mut self, row: u32, col: u16) -> &mut Self {
+        self.freeze = (row > 0 || col > 0).then_some((row, col));
+        self
+    }
+
+    /// Zoom percentage, 10 to 400.
+    pub fn set_zoom(&mut self, percent: u16) -> &mut Self {
+        self.zoom = Some(percent.clamp(10, 400));
+        self
+    }
+
+    /// Colours the sheet's tab.
+    pub fn set_tab_color(&mut self, color: super::Color) -> &mut Self {
+        self.tab_color = Some(color);
+        self
+    }
+
+    /// Hides the sheet's tab.
+    pub fn hide(&mut self) -> &mut Self {
+        self.hidden = true;
+        self
+    }
+
+    /// Hides the gridlines.
+    pub fn hide_gridlines(&mut self) -> &mut Self {
+        self.gridlines = false;
+        self
+    }
+
+    /// Merges cells; write the value into the top-left one.
+    pub fn merge(&mut self, area: Area) -> &mut Self {
+        self.merges.push(area);
+        self
+    }
+
+    /// Adds a table. Its header row is written from the column headings; calculated columns fill
+    /// every data row you leave empty.
+    pub fn add_table(&mut self, table: Table) -> Result<&mut Self> {
+        if table.columns.len() != table.area.width() as usize {
+            return Err(Error::Invalid(format!(
+                "table {} covers {} columns but names {}",
+                table.name,
+                table.area.width(),
+                table.columns.len()
+            )));
+        }
+        if !valid_table_name(&table.name) {
+            return Err(Error::Invalid(format!("{:?} is not a valid table name", table.name)));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for c in &table.columns {
+            if !seen.insert(c.header.to_lowercase()) {
+                return Err(Error::Invalid(format!("table {} has two columns called {:?}", table.name, c.header)));
+            }
+        }
+        if self.tables.iter().any(|t| overlaps(&t.area, &table.area)) {
+            return Err(Error::Invalid(format!("table {} overlaps another table", table.name)));
+        }
+        self.tables.push(table);
+        Ok(self)
+    }
+
+    /// Adds a conditional format over one or more ranges.
+    pub fn conditional_format(&mut self, areas: &[Area], rule: Rule, format: Format) -> &mut Self {
+        let rule = match rule {
+            Rule::Expression(f) => Rule::Expression(crate::formula::to_file(&f, None).text),
+            Rule::CellIs(op, a, b) => {
+                Rule::CellIs(op, crate::formula::to_file(&a, None).text, b.map(|b| crate::formula::to_file(&b, None).text))
+            }
+        };
+        self.conditional.push(ConditionalFormat { areas: areas.to_vec(), rule, format, stop: false });
+        self
+    }
+
+    /// Adds a data validation rule.
+    pub fn data_validation(&mut self, validation: DataValidation) -> &mut Self {
+        self.validations.push(validation);
+        self
+    }
+}
+
+fn overlaps(a: &Area, b: &Area) -> bool {
+    a.first_row <= b.last_row && b.first_row <= a.last_row && a.first_col <= b.last_col && b.first_col <= a.last_col
+}
+
+fn valid_table_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else { return false };
+    if !(first.is_alphabetic() || first == '_' || first == '\\') {
+        return false;
+    }
+    if !name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '\\') || name.len() > 255 {
+        return false;
+    }
+    // Names that read as cell references (A1, R1C1) are not allowed.
+    crate::cell::parse_cell_bytes(name.as_bytes()).is_none() && !matches!(name.to_ascii_uppercase().as_str(), "R" | "C")
+}
+
+/// Column width in characters to the value stored (Calibri 11: 7 pixels a digit, 5 of padding).
+pub(crate) fn stored_width(width: f64) -> f64 {
+    let px = if width < 1.0 { (width * 12.0 + 0.5).floor() } else { (width * 7.0 + 0.5).floor() + 5.0 };
+    ((px / 7.0) * 256.0).floor() / 256.0
+}
+
+/// What [`Worksheet::prepare`] gives: sorted cells, each cell's shared-formula role, the shared
+/// groups, and the translated formulas.
+pub(crate) type PreparedParts = (Vec<CellRec>, Vec<u8>, HashMap<usize, (u32, Option<Area>)>, Vec<(String, bool)>);
+
+/// Everything the sheet XML needs that the workbook decides: global string numbers, table and
+/// conditional-format style numbers, and translated formulas.
+pub(crate) struct Prepared {
+    /// Sorted, deduplicated cells (the table header and calculated-column cells added).
+    pub cells: Vec<CellRec>,
+    /// Local text number → shared string number.
+    pub sst: Vec<u32>,
+    /// Local formula number → (stored text, dynamic).
+    pub formulas: Vec<(String, bool)>,
+    /// For each cell: 0 = plain formula or not a formula, 1 = shared master, 2 = shared child.
+    pub roles: Vec<u8>,
+    /// Shared group number and, for a master, the area it covers.
+    pub shared: HashMap<usize, (u32, Option<Area>)>,
+    pub dxf_of_conditional: Vec<u32>,
+    pub table_rels: Vec<String>,
+}
+
+impl Worksheet {
+    /// Sorts the cells, fills table headers and calculated columns, and groups identical formulas
+    /// down a column into shared formulas.
+    pub(crate) fn prepare(&mut self, share_formulas: bool) -> PreparedParts {
+        // Table headers and calculated columns.
+        let tables = self.tables.clone();
+        let mut written: std::collections::HashSet<(u32, u16)> = std::collections::HashSet::new();
+        if tables.iter().any(|t| t.columns.iter().any(|c| c.formula.is_some())) {
+            written = self.cells.iter().map(|c| (c.row, c.col)).collect();
+        }
+        for t in &tables {
+            for (i, c) in t.columns.iter().enumerate() {
+                let col = t.area.first_col + i as u16;
+                let id = self.texts.id(&c.header);
+                self.cells.push(CellRec { row: t.area.first_row, col, style: 0, data: Data::Text(id) });
+                if let Some(f) = &c.formula {
+                    let fid = self.formulas.id(f);
+                    for row in t.area.first_row + 1..=t.area.last_row {
+                        if !written.contains(&(row, col)) {
+                            self.cells.push(CellRec {
+                                row,
+                                col,
+                                style: c.format.map_or(0, |f| f.0),
+                                data: Data::Formula { id: fid, cached: Cached::None, dynamic: false },
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // Sort; the last write to a cell wins.
+        let mut cells = std::mem::take(&mut self.cells);
+        if !cells.windows(2).all(|w| (w[0].row, w[0].col) < (w[1].row, w[1].col)) {
+            cells.sort_by_key(|c| (c.row, c.col));
+            let mut out: Vec<CellRec> = Vec::with_capacity(cells.len());
+            for c in cells {
+                match out.last_mut() {
+                    Some(last) if last.row == c.row && last.col == c.col => *last = c,
+                    _ => out.push(c),
+                }
+            }
+            cells = out;
+        }
+        // Translate each distinct formula once, in the context of the table it sits in.
+        let mut translated: HashMap<(u32, Option<usize>), usize> = HashMap::new();
+        let mut list: Vec<(String, bool)> = Vec::new();
+        for c in cells.iter_mut() {
+            if let Data::Formula { id, dynamic, .. } = &mut c.data {
+                let table = tables.iter().position(|t| t.area.contains(c.row, c.col));
+                let slot = *translated.entry((*id, table)).or_insert_with(|| {
+                    let t = crate::formula::to_file(&self.formulas.items[*id as usize], table.map(|i| tables[i].name.as_str()));
+                    list.push((t.text, t.dynamic));
+                    list.len() - 1
+                });
+                *dynamic |= list[slot].1;
+                *id = slot as u32;
+            }
+        }
+        // Shared formulas: runs down a column of the same formula with no relative reference.
+        let mut roles = vec![0u8; cells.len()];
+        let mut shared: HashMap<usize, (u32, Option<Area>)> = HashMap::new();
+        if share_formulas {
+            let shareable: Vec<bool> = list.iter().map(|(t, dynamic)| !dynamic && crate::formula::can_share(t)).collect();
+            // column → (formula, first index, last row, member indexes count)
+            let mut open: HashMap<u16, (u32, usize, u32, u32)> = HashMap::new();
+            let mut runs: Vec<(usize, u32, u16, u32)> = Vec::new(); // (master index, first row, col, last row)
+            let mut members: HashMap<usize, Vec<usize>> = HashMap::new();
+            for (i, c) in cells.iter().enumerate() {
+                let fid = match c.data {
+                    Data::Formula { id, dynamic: false, .. } if shareable[id as usize] => Some(id),
+                    _ => None,
+                };
+                let entry = open.get(&c.col).copied();
+                match (fid, entry) {
+                    (Some(f), Some((of, master, last_row, _))) if of == f && last_row + 1 == c.row => {
+                        open.insert(c.col, (f, master, c.row, 0));
+                        members.entry(master).or_default().push(i);
+                    }
+                    (fid, entry) => {
+                        if let Some((_, master, last_row, _)) = entry {
+                            runs.push((master, cells[master].row, c.col, last_row));
+                            open.remove(&c.col);
+                        }
+                        if let Some(f) = fid {
+                            open.insert(c.col, (f, i, c.row, 0));
+                        }
+                    }
+                }
+            }
+            for (col, (_, master, last_row, _)) in open {
+                runs.push((master, cells[master].row, col, last_row));
+            }
+            runs.sort_by_key(|r| r.0);
+            let mut si = 0u32;
+            for (master, first_row, col, last_row) in runs {
+                let Some(children) = members.get(&master) else { continue };
+                if children.is_empty() {
+                    continue;
+                }
+                roles[master] = 1;
+                shared.insert(master, (si, Some(Area::new(first_row, col, last_row, col))));
+                for &child in children {
+                    roles[child] = 2;
+                    shared.insert(child, (si, None));
+                }
+                si += 1;
+            }
+        }
+        (cells, roles, shared, list)
+    }
+}
+
+/// Renders cells `range` of the prepared sheet as `<row>` elements.
+pub(crate) fn render_rows(p: &Prepared, results: &Interner, rows: &HashMap<u32, RowInfo>, range: std::ops::Range<usize>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(range.len() * 48);
+    let mut i = range.start;
+    while i < range.end {
+        let row = p.cells[i].row;
+        out.extend_from_slice(b"<row r=\"");
+        push_u32(&mut out, row + 1);
+        out.push(b'"');
+        if let Some(info) = rows.get(&row) {
+            row_attrs(&mut out, info);
+        }
+        out.push(b'>');
+        while i < range.end && p.cells[i].row == row {
+            render_cell(&mut out, p, results, i);
+            i += 1;
+        }
+        out.extend_from_slice(b"</row>");
+    }
+    out
+}
+
+pub(crate) fn row_attrs(out: &mut Vec<u8>, info: &RowInfo) {
+    if let Some(s) = info.style {
+        out.extend_from_slice(b" s=\"");
+        push_u32(out, s);
+        out.extend_from_slice(b"\" customFormat=\"1\"");
+    }
+    if let Some(h) = info.height {
+        out.extend_from_slice(format!(" ht=\"{h}\" customHeight=\"1\"").as_bytes());
+    }
+    if info.hidden {
+        out.extend_from_slice(b" hidden=\"1\"");
+    }
+}
+
+fn render_cell(out: &mut Vec<u8>, p: &Prepared, results: &Interner, i: usize) {
+    let c = &p.cells[i];
+    out.extend_from_slice(b"<c r=\"");
+    push_cell_name(out, c.row, c.col);
+    out.push(b'"');
+    if c.style != 0 {
+        out.extend_from_slice(b" s=\"");
+        push_u32(out, c.style);
+        out.push(b'"');
+    }
+    match c.data {
+        Data::Number(n) => {
+            out.extend_from_slice(b"><v>");
+            out.extend_from_slice(format_number(n).as_bytes());
+            out.extend_from_slice(b"</v></c>");
+        }
+        Data::Text(id) => {
+            out.extend_from_slice(b" t=\"s\"><v>");
+            push_u32(out, p.sst[id as usize]);
+            out.extend_from_slice(b"</v></c>");
+        }
+        Data::Bool(b) => {
+            out.extend_from_slice(if b { b" t=\"b\"><v>1</v></c>" } else { b" t=\"b\"><v>0</v></c>" });
+        }
+        Data::Error(e) => {
+            out.extend_from_slice(b" t=\"e\"><v>");
+            out.extend_from_slice(crate::read::ERRORS[e as usize].as_bytes());
+            out.extend_from_slice(b"</v></c>");
+        }
+        Data::Blank => out.extend_from_slice(b"/>"),
+        Data::Formula { id, cached, dynamic } => {
+            if dynamic {
+                out.extend_from_slice(b" cm=\"1\"");
+            }
+            match cached {
+                Cached::Text(_) => out.extend_from_slice(b" t=\"str\""),
+                Cached::Bool(_) => out.extend_from_slice(b" t=\"b\""),
+                Cached::Error(_) => out.extend_from_slice(b" t=\"e\""),
+                _ => {}
+            }
+            out.push(b'>');
+            let text = &p.formulas[id as usize].0;
+            match (p.roles[i], dynamic) {
+                (2, _) => {
+                    out.extend_from_slice(b"<f t=\"shared\" si=\"");
+                    push_u32(out, p.shared[&i].0);
+                    out.extend_from_slice(b"\"/>");
+                }
+                (1, _) => {
+                    let (si, area) = p.shared[&i];
+                    out.extend_from_slice(b"<f t=\"shared\" ref=\"");
+                    out.extend_from_slice(area.expect("a master covers an area").name().as_bytes());
+                    out.extend_from_slice(b"\" si=\"");
+                    push_u32(out, si);
+                    out.extend_from_slice(b"\">");
+                    escape_plain_into(out, text);
+                    out.extend_from_slice(b"</f>");
+                }
+                (_, true) => {
+                    out.extend_from_slice(b"<f t=\"array\" ref=\"");
+                    push_cell_name(out, c.row, c.col);
+                    out.extend_from_slice(b"\">");
+                    escape_plain_into(out, text);
+                    out.extend_from_slice(b"</f>");
+                }
+                _ => {
+                    out.extend_from_slice(b"<f>");
+                    escape_plain_into(out, text);
+                    out.extend_from_slice(b"</f>");
+                }
+            }
+            match cached {
+                Cached::None => {}
+                Cached::Number(n) => {
+                    out.extend_from_slice(b"<v>");
+                    out.extend_from_slice(format_number(n).as_bytes());
+                    out.extend_from_slice(b"</v>");
+                }
+                Cached::Text(t) => {
+                    out.extend_from_slice(b"<v>");
+                    escape_into(out, &results.items[t as usize]);
+                    out.extend_from_slice(b"</v>");
+                }
+                Cached::Bool(b) => out.extend_from_slice(if b { b"<v>1</v>" } else { b"<v>0</v>" }),
+                Cached::Error(e) => {
+                    out.extend_from_slice(b"<v>");
+                    out.extend_from_slice(crate::read::ERRORS[e as usize].as_bytes());
+                    out.extend_from_slice(b"</v>");
+                }
+            }
+            out.extend_from_slice(b"</c>");
+        }
+    }
+}
+
+/// The XML before `<sheetData>`.
+pub(crate) fn render_head(ws: &Worksheet, p: &Prepared, selected: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2048);
+    out.extend_from_slice(b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">");
+    if let Some(c) = ws.tab_color {
+        out.extend_from_slice(format!("<sheetPr><tabColor rgb=\"FF{:06X}\"/></sheetPr>", c.0).as_bytes());
+    }
+    let dim = match (p.cells.first(), p.cells.last()) {
+        (Some(_), Some(last)) => {
+            let min_col = p.cells.iter().map(|c| c.col).min().unwrap_or(0);
+            let max_col = p.cells.iter().map(|c| c.col).max().unwrap_or(0);
+            Area::new(p.cells[0].row, min_col, last.row, max_col).name()
+        }
+        _ => "A1".to_string(),
+    };
+    out.extend_from_slice(format!("<dimension ref=\"{dim}\"/>").as_bytes());
+    out.extend_from_slice(b"<sheetViews><sheetView");
+    if !ws.gridlines {
+        out.extend_from_slice(b" showGridLines=\"0\"");
+    }
+    if selected {
+        out.extend_from_slice(b" tabSelected=\"1\"");
+    }
+    if let Some(z) = ws.zoom {
+        out.extend_from_slice(format!(" zoomScale=\"{z}\" zoomScaleNormal=\"{z}\"").as_bytes());
+    }
+    out.extend_from_slice(b" workbookViewId=\"0\"");
+    match ws.freeze {
+        None => out.extend_from_slice(b"/>"),
+        Some((rows, cols)) => {
+            out.push(b'>');
+            let top_left = crate::cell::cell_name(rows, cols);
+            match (rows > 0, cols > 0) {
+                (true, true) => out.extend_from_slice(
+                    format!(
+                        "<pane xSplit=\"{cols}\" ySplit=\"{rows}\" topLeftCell=\"{top_left}\" activePane=\"bottomRight\" state=\"frozen\"/><selection pane=\"topRight\" activeCell=\"{a}\" sqref=\"{a}\"/><selection pane=\"bottomLeft\" activeCell=\"{b}\" sqref=\"{b}\"/><selection pane=\"bottomRight\"/>",
+                        a = crate::cell::cell_name(0, cols),
+                        b = crate::cell::cell_name(rows, 0)
+                    )
+                    .as_bytes(),
+                ),
+                (true, false) => out.extend_from_slice(
+                    format!("<pane ySplit=\"{rows}\" topLeftCell=\"{top_left}\" activePane=\"bottomLeft\" state=\"frozen\"/><selection pane=\"bottomLeft\"/>").as_bytes(),
+                ),
+                _ => out.extend_from_slice(format!("<pane xSplit=\"{cols}\" topLeftCell=\"{top_left}\" activePane=\"topRight\" state=\"frozen\"/><selection pane=\"topRight\"/>").as_bytes()),
+            }
+            out.extend_from_slice(b"</sheetView>");
+        }
+    }
+    out.extend_from_slice(b"</sheetViews><sheetFormatPr defaultRowHeight=\"15\"/>");
+    if !ws.cols.is_empty() {
+        out.extend_from_slice(b"<cols>");
+        for c in &ws.cols {
+            let width = if c.hidden { 0.0 } else { stored_width(c.width.unwrap_or(8.43)) };
+            out.extend_from_slice(format!("<col min=\"{}\" max=\"{}\" width=\"{width}\"", c.first + 1, c.last + 1).as_bytes());
+            if let Some(s) = c.style {
+                out.extend_from_slice(format!(" style=\"{s}\"").as_bytes());
+            }
+            if c.hidden {
+                out.extend_from_slice(b" hidden=\"1\"");
+            }
+            if c.width.is_some() || c.hidden {
+                out.extend_from_slice(b" customWidth=\"1\"");
+            }
+            out.extend_from_slice(b"/>");
+        }
+        out.extend_from_slice(b"</cols>");
+    }
+    out.extend_from_slice(b"<sheetData>");
+    out
+}
+
+fn sqref(areas: &[Area]) -> String {
+    areas.iter().map(Area::name).collect::<Vec<_>>().join(" ")
+}
+
+/// The XML after `</sheetData>`.
+pub(crate) fn render_tail(ws: &Worksheet, p: &Prepared) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1024);
+    out.extend_from_slice(b"</sheetData>");
+    if !ws.merges.is_empty() {
+        out.extend_from_slice(format!("<mergeCells count=\"{}\">", ws.merges.len()).as_bytes());
+        for m in &ws.merges {
+            out.extend_from_slice(format!("<mergeCell ref=\"{}\"/>", m.name()).as_bytes());
+        }
+        out.extend_from_slice(b"</mergeCells>");
+    }
+    for (priority, (cf, dxf)) in ws.conditional.iter().zip(&p.dxf_of_conditional).enumerate() {
+        out.extend_from_slice(format!("<conditionalFormatting sqref=\"{}\">", sqref(&cf.areas)).as_bytes());
+        let stop = if cf.stop { " stopIfTrue=\"1\"" } else { "" };
+        match &cf.rule {
+            Rule::Expression(f) => {
+                out.extend_from_slice(
+                    format!("<cfRule type=\"expression\" dxfId=\"{dxf}\" priority=\"{}\"{stop}><formula>", priority + 1).as_bytes(),
+                );
+                escape_plain_into(&mut out, f);
+                out.extend_from_slice(b"</formula></cfRule>");
+            }
+            Rule::CellIs(op, a, b) => {
+                out.extend_from_slice(
+                    format!("<cfRule type=\"cellIs\" dxfId=\"{dxf}\" priority=\"{}\" operator=\"{op}\"{stop}><formula>", priority + 1)
+                        .as_bytes(),
+                );
+                escape_plain_into(&mut out, a);
+                out.extend_from_slice(b"</formula>");
+                if let Some(b) = b {
+                    out.extend_from_slice(b"<formula>");
+                    escape_plain_into(&mut out, b);
+                    out.extend_from_slice(b"</formula>");
+                }
+                out.extend_from_slice(b"</cfRule>");
+            }
+        }
+        out.extend_from_slice(b"</conditionalFormatting>");
+    }
+    if !ws.validations.is_empty() {
+        out.extend_from_slice(format!("<dataValidations count=\"{}\">", ws.validations.len()).as_bytes());
+        for v in &ws.validations {
+            let kind = match v.kind {
+                DvKind::List => "list",
+                DvKind::Date => "date",
+                DvKind::Whole => "whole",
+                DvKind::Decimal => "decimal",
+                DvKind::TextLength => "textLength",
+                DvKind::Custom => "custom",
+            };
+            out.extend_from_slice(format!("<dataValidation type=\"{kind}\"").as_bytes());
+            if v.error_style != "stop" {
+                out.extend_from_slice(format!(" errorStyle=\"{}\"", v.error_style).as_bytes());
+            }
+            if let Some(op) = v.operator.filter(|o| *o != "between") {
+                out.extend_from_slice(format!(" operator=\"{op}\"").as_bytes());
+            }
+            out.extend_from_slice(b" allowBlank=\"1\"");
+            if v.kind == DvKind::List && !v.dropdown {
+                // Excel's flag is inverted: showDropDown="1" hides the arrow.
+                out.extend_from_slice(b" showDropDown=\"1\"");
+            }
+            out.extend_from_slice(b" showInputMessage=\"1\" showErrorMessage=\"1\"");
+            if let Some((title, msg)) = &v.error {
+                out.extend_from_slice(b" errorTitle=\"");
+                escape_plain_into(&mut out, title);
+                out.extend_from_slice(b"\" error=\"");
+                escape_plain_into(&mut out, msg);
+                out.push(b'"');
+            }
+            if let Some((title, msg)) = &v.input {
+                out.extend_from_slice(b" promptTitle=\"");
+                escape_plain_into(&mut out, title);
+                out.extend_from_slice(b"\" prompt=\"");
+                escape_plain_into(&mut out, msg);
+                out.push(b'"');
+            }
+            out.extend_from_slice(format!(" sqref=\"{}\"><formula1>", sqref(&v.areas)).as_bytes());
+            escape_plain_into(&mut out, &v.formula1);
+            out.extend_from_slice(b"</formula1>");
+            if let Some(f2) = &v.formula2 {
+                out.extend_from_slice(b"<formula2>");
+                escape_plain_into(&mut out, f2);
+                out.extend_from_slice(b"</formula2>");
+            }
+            out.extend_from_slice(b"</dataValidation>");
+        }
+        out.extend_from_slice(b"</dataValidations>");
+    }
+    out.extend_from_slice(b"<pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/>");
+    if !p.table_rels.is_empty() {
+        out.extend_from_slice(format!("<tableParts count=\"{}\">", p.table_rels.len()).as_bytes());
+        for id in &p.table_rels {
+            out.extend_from_slice(format!("<tablePart r:id=\"{id}\"/>").as_bytes());
+        }
+        out.extend_from_slice(b"</tableParts>");
+    }
+    out.extend_from_slice(b"</worksheet>");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn widths_match_excel() {
+        assert_eq!(stored_width(12.0), 12.7109375);
+        assert_eq!(stored_width(9.0), 9.7109375);
+        assert_eq!(stored_width(30.0), 30.7109375);
+    }
+}

@@ -1,0 +1,430 @@
+//! Writing new workbooks.
+//!
+//! ```no_run
+//! use xlcraft::write::{Format, Workbook};
+//! let mut book = Workbook::new();
+//! let money = book.add_format(Format::new().num_format("#,##0.00"));
+//! let sheet = book.add_sheet("Data")?;
+//! book.sheet(sheet).write(0, 0, "Amount", None)?.write(1, 0, 710.49, Some(money))?;
+//! book.sheet(sheet).formula(2, 0, "=SUM(A2:A2)", Some(money), 710.49)?;
+//! book.save("out.xlsx")?;
+//! # Ok::<(), xlcraft::Error>(())
+//! ```
+
+mod format;
+mod sheet;
+
+use std::collections::HashMap;
+use std::path::Path;
+
+pub use format::{Align, BorderStyle, Color, Format, FormatId, VAlign};
+pub use sheet::{CellValue, DataValidation, Rule, Table, TableColumn, Worksheet};
+
+use crate::error::{Error, Result};
+use crate::xml::{escape, escape_into};
+use crate::zip::{Item, NewPart, par_map, write_package};
+use sheet::{Data, Prepared, render_head, render_rows, render_tail};
+
+/// A sheet in the workbook, by position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SheetId(usize);
+
+/// A workbook being written.
+pub struct Workbook {
+    sheets: Vec<Worksheet>,
+    styles: format::Styles,
+    names: Vec<(String, String, Option<usize>)>,
+    title: Option<String>,
+    author: Option<String>,
+    company: Option<String>,
+    active: usize,
+    level: u32,
+    share_formulas: bool,
+}
+
+impl Default for Workbook {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+const METADATA: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xda="http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray"><metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000" copy="1" pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1" clearComments="1" assign="1" coerce="1" cellMeta="1"/></metadataTypes><futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}"><xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk></futureMetadata><cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>"#;
+
+const THEME: &str = include_str!("../../data/theme1.xml");
+
+const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+/// Cells per chunk of sheet XML built on one core.
+const CELLS_PER_CHUNK: usize = 40_000;
+
+impl Workbook {
+    /// An empty workbook.
+    pub fn new() -> Self {
+        Workbook {
+            sheets: Vec::new(),
+            styles: format::Styles::new(),
+            names: Vec::new(),
+            title: None,
+            author: None,
+            company: None,
+            active: 0,
+            level: 6,
+            share_formulas: true,
+        }
+    }
+
+    /// Adds a worksheet at the end.
+    pub fn add_sheet(&mut self, name: &str) -> Result<SheetId> {
+        if name.is_empty()
+            || name.chars().count() > 31
+            || name.contains(['[', ']', ':', '*', '?', '/', '\\'])
+            || name.starts_with('\'')
+            || name.ends_with('\'')
+        {
+            return Err(Error::Invalid(format!("{name:?} cannot be a sheet name (1 to 31 characters, none of [ ] : * ? / \\)")));
+        }
+        if self.sheets.iter().any(|s| s.name.to_lowercase() == name.to_lowercase()) {
+            return Err(Error::Invalid(format!("there is already a sheet called {name:?}")));
+        }
+        self.sheets.push(Worksheet::new(name.to_string()));
+        Ok(SheetId(self.sheets.len() - 1))
+    }
+
+    /// A sheet to write into.
+    pub fn sheet(&mut self, id: SheetId) -> &mut Worksheet {
+        &mut self.sheets[id.0]
+    }
+
+    /// Registers a format and returns the id cells use. The same format twice gives the same id.
+    pub fn add_format(&mut self, format: Format) -> FormatId {
+        self.styles.add(format)
+    }
+
+    /// The format behind an id.
+    pub fn format(&self, id: FormatId) -> &Format {
+        self.styles.get(id)
+    }
+
+    /// Defines a workbook name, such as `BrokerList` → `='Payroll - Comm Splits'!$F$2:$F$26`.
+    pub fn define_name(&mut self, name: &str, refers_to: &str) -> &mut Self {
+        self.names.push((name.to_string(), crate::formula::to_file(refers_to, None).text, None));
+        self
+    }
+
+    /// Defines a name local to one sheet.
+    pub fn define_sheet_name(&mut self, sheet: SheetId, name: &str, refers_to: &str) -> &mut Self {
+        self.names.push((name.to_string(), crate::formula::to_file(refers_to, None).text, Some(sheet.0)));
+        self
+    }
+
+    /// The sheet that opens first.
+    pub fn set_active(&mut self, sheet: SheetId) -> &mut Self {
+        self.active = sheet.0;
+        self
+    }
+
+    /// Document title (File › Info).
+    pub fn set_title(&mut self, title: &str) -> &mut Self {
+        self.title = Some(title.to_string());
+        self
+    }
+
+    /// Document author.
+    pub fn set_author(&mut self, author: &str) -> &mut Self {
+        self.author = Some(author.to_string());
+        self
+    }
+
+    /// Company (File › Info).
+    pub fn set_company(&mut self, company: &str) -> &mut Self {
+        self.company = Some(company.to_string());
+        self
+    }
+
+    /// Compression level 1 (fastest) to 9 (smallest). Default 6, as Excel.
+    pub fn set_compression(&mut self, level: u32) -> &mut Self {
+        self.level = level.clamp(1, 9);
+        self
+    }
+
+    /// Store a run of identical formulas down a column once (Excel's shared formulas). On by default:
+    /// it makes files smaller and faster to open. Formulas with table references are never shared,
+    /// since Excel refuses them.
+    pub fn set_shared_formulas(&mut self, on: bool) -> &mut Self {
+        self.share_formulas = on;
+        self
+    }
+
+    /// Writes the workbook to a file.
+    pub fn save(&mut self, path: impl AsRef<Path>) -> Result<()> {
+        let bytes = self.to_bytes()?;
+        std::fs::write(path, bytes)?;
+        Ok(())
+    }
+
+    /// The workbook as `.xlsx` bytes.
+    pub fn to_bytes(&mut self) -> Result<Vec<u8>> {
+        if self.sheets.is_empty() {
+            self.add_sheet("Sheet1")?;
+        }
+        let share = self.share_formulas;
+        // 1. Each sheet: sorted cells, table cells, translated formulas.
+        let mut prepared: Vec<Prepared> = Vec::new();
+        for ws in &mut self.sheets {
+            let (cells, roles, shared, formulas) = ws.prepare(share);
+            prepared.push(Prepared {
+                cells,
+                sst: Vec::new(),
+                formulas,
+                roles,
+                shared,
+                dxf_of_conditional: Vec::new(),
+                table_rels: Vec::new(),
+            });
+        }
+        // 2. The shared string table, in first-use order.
+        let mut sst: Vec<&str> = Vec::new();
+        let mut sst_ids: HashMap<&str, u32> = HashMap::new();
+        for (ws, p) in self.sheets.iter().zip(prepared.iter_mut()) {
+            let mut map = vec![u32::MAX; ws.texts.items.len()];
+            for c in &p.cells {
+                if let Data::Text(id) = c.data
+                    && map[id as usize] == u32::MAX
+                {
+                    let text: &str = &ws.texts.items[id as usize];
+                    map[id as usize] = *sst_ids.entry(text).or_insert_with(|| {
+                        sst.push(text);
+                        sst.len() as u32 - 1
+                    });
+                }
+            }
+            p.sst = map;
+        }
+        // 3. Differential formats: conditional formats, then table columns.
+        let mut dxfs: Vec<Format> = Vec::new();
+        let dxf_id = |f: &Format, dxfs: &mut Vec<Format>| -> u32 {
+            match dxfs.iter().position(|d| d == f) {
+                Some(i) => i as u32,
+                None => {
+                    dxfs.push(f.clone());
+                    dxfs.len() as u32 - 1
+                }
+            }
+        };
+        let mut table_dxfs: Vec<Vec<Option<u32>>> = Vec::new();
+        for ws in &self.sheets {
+            for t in &ws.tables {
+                table_dxfs.push(t.columns.iter().map(|c| c.format.map(|f| dxf_id(self.styles.get(f), &mut dxfs))).collect());
+            }
+        }
+        for (ws, p) in self.sheets.iter().zip(prepared.iter_mut()) {
+            p.dxf_of_conditional = ws.conditional.iter().map(|cf| dxf_id(&cf.format, &mut dxfs)).collect();
+        }
+        // 4. Parts.
+        let mut parts: Vec<NewPart> = Vec::new();
+        let mut overrides: Vec<(String, &str)> = Vec::new();
+        let mut table_no = 0usize;
+        let any_dynamic = prepared.iter().any(|p| p.cells.iter().any(|c| matches!(c.data, Data::Formula { dynamic: true, .. })));
+        for (i, (ws, p)) in self.sheets.iter().zip(prepared.iter_mut()).enumerate() {
+            let mut rels = String::new();
+            for (k, t) in ws.tables.iter().enumerate() {
+                table_no += 1;
+                let rid = format!("rId{}", k + 1);
+                rels.push_str(&format!("<Relationship Id=\"{rid}\" Type=\"{REL}/table\" Target=\"../tables/table{table_no}.xml\"/>"));
+                p.table_rels.push(rid);
+                parts.push(NewPart::whole(format!("xl/tables/table{table_no}.xml"), table_xml(t, table_no, &table_dxfs[table_no - 1])));
+                overrides.push((
+                    format!("/xl/tables/table{table_no}.xml"),
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml",
+                ));
+            }
+            if !rels.is_empty() {
+                parts.push(NewPart::whole(format!("xl/worksheets/_rels/sheet{}.xml.rels", i + 1), rels_xml(&rels)));
+            }
+            // Rows render on every core, a chunk of cells each, cut at row boundaries.
+            let mut bounds = vec![0usize];
+            let mut at = CELLS_PER_CHUNK;
+            while at < p.cells.len() {
+                let row = p.cells[at].row;
+                while at < p.cells.len() && p.cells[at].row == row {
+                    at += 1;
+                }
+                if at < p.cells.len() {
+                    bounds.push(at);
+                }
+                at += CELLS_PER_CHUNK;
+            }
+            bounds.push(p.cells.len());
+            let p_ref: &Prepared = p;
+            let chunks = par_map(bounds.len() - 1, |k| render_rows(p_ref, &ws.results, &ws.rows, bounds[k]..bounds[k + 1]));
+            let mut all = vec![render_head(ws, p, i == self.active)];
+            all.extend(chunks);
+            all.push(render_tail(ws, p));
+            parts.push(NewPart { name: format!("xl/worksheets/sheet{}.xml", i + 1), chunks: all });
+            overrides.push((
+                format!("/xl/worksheets/sheet{}.xml", i + 1),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml",
+            ));
+        }
+
+        // Workbook part.
+        let mut wb = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><fileVersion appName=\"xl\" lastEdited=\"7\" lowestEdited=\"7\" rupBuild=\"27328\"/><workbookPr defaultThemeVersion=\"166925\"/>",
+        );
+        wb.push_str(&format!("<bookViews><workbookView xWindow=\"240\" yWindow=\"15\" windowWidth=\"16095\" windowHeight=\"9660\" activeTab=\"{}\"/></bookViews><sheets>", self.active));
+        for (i, ws) in self.sheets.iter().enumerate() {
+            let state = if ws.hidden { " state=\"hidden\"" } else { "" };
+            wb.push_str(&format!("<sheet name=\"{}\" sheetId=\"{}\"{state} r:id=\"rId{}\"/>", escape(&ws.name), i + 1, i + 1));
+        }
+        wb.push_str("</sheets>");
+        if !self.names.is_empty() {
+            let mut names = self.names.clone();
+            names.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then(a.2.cmp(&b.2)));
+            wb.push_str("<definedNames>");
+            for (name, formula, sheet) in &names {
+                let local = sheet.map(|s| format!(" localSheetId=\"{s}\"")).unwrap_or_default();
+                wb.push_str(&format!("<definedName name=\"{}\"{local}>{}</definedName>", escape(name), escape(formula)));
+            }
+            wb.push_str("</definedNames>");
+        }
+        wb.push_str("<calcPr calcId=\"191029\" fullCalcOnLoad=\"1\"/></workbook>");
+
+        let n = self.sheets.len();
+        let mut wb_rels = String::new();
+        for i in 0..n {
+            wb_rels.push_str(&format!(
+                "<Relationship Id=\"rId{}\" Type=\"{REL}/worksheet\" Target=\"worksheets/sheet{}.xml\"/>",
+                i + 1,
+                i + 1
+            ));
+        }
+        wb_rels.push_str(&format!("<Relationship Id=\"rId{}\" Type=\"{REL}/theme\" Target=\"theme/theme1.xml\"/>", n + 1));
+        wb_rels.push_str(&format!("<Relationship Id=\"rId{}\" Type=\"{REL}/styles\" Target=\"styles.xml\"/>", n + 2));
+        let mut next = n + 3;
+        if !sst.is_empty() {
+            wb_rels.push_str(&format!("<Relationship Id=\"rId{next}\" Type=\"{REL}/sharedStrings\" Target=\"sharedStrings.xml\"/>"));
+            next += 1;
+        }
+        if any_dynamic {
+            wb_rels.push_str(&format!("<Relationship Id=\"rId{next}\" Type=\"{REL}/sheetMetadata\" Target=\"metadata.xml\"/>"));
+        }
+
+        let mut sst_xml: Vec<u8> = Vec::new();
+        if !sst.is_empty() {
+            sst_xml.extend_from_slice(format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"{}\" uniqueCount=\"{}\">", sst.len(), sst.len()).as_bytes());
+            for s in &sst {
+                let pad = s.starts_with(char::is_whitespace) || s.ends_with(char::is_whitespace);
+                sst_xml.extend_from_slice(if pad { b"<si><t xml:space=\"preserve\">" } else { b"<si><t>" });
+                escape_into(&mut sst_xml, s);
+                sst_xml.extend_from_slice(b"</t></si>");
+            }
+            sst_xml.extend_from_slice(b"</sst>");
+        }
+
+        let mut ct = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>",
+        );
+        let mut all_overrides: Vec<(String, &str)> = vec![
+            ("/docProps/app.xml".into(), "application/vnd.openxmlformats-officedocument.extended-properties+xml"),
+            ("/docProps/core.xml".into(), "application/vnd.openxmlformats-package.core-properties+xml"),
+            ("/xl/workbook.xml".into(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"),
+            ("/xl/styles.xml".into(), "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"),
+            ("/xl/theme/theme1.xml".into(), "application/vnd.openxmlformats-officedocument.theme+xml"),
+        ];
+        all_overrides.extend(overrides);
+        if !sst.is_empty() {
+            all_overrides
+                .push(("/xl/sharedStrings.xml".into(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"));
+        }
+        if any_dynamic {
+            all_overrides
+                .push(("/xl/metadata.xml".into(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"));
+        }
+        for (part, kind) in &all_overrides {
+            ct.push_str(&format!("<Override PartName=\"{part}\" ContentType=\"{kind}\"/>"));
+        }
+        ct.push_str("</Types>");
+
+        let now = now_w3c();
+        let core = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:dcmitype=\"http://purl.org/dc/dcmitype/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">{}<dc:creator>{}</dc:creator><cp:lastModifiedBy>{}</cp:lastModifiedBy><dcterms:created xsi:type=\"dcterms:W3CDTF\">{now}</dcterms:created><dcterms:modified xsi:type=\"dcterms:W3CDTF\">{now}</dcterms:modified></cp:coreProperties>",
+            self.title.as_ref().map(|t| format!("<dc:title>{}</dc:title>", escape(t))).unwrap_or_default(),
+            escape(self.author.as_deref().unwrap_or("")),
+            escape(self.author.as_deref().unwrap_or("")),
+        );
+        let app = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\"><Application>Microsoft Excel</Application><DocSecurity>0</DocSecurity><ScaleCrop>false</ScaleCrop>{}<LinksUpToDate>false</LinksUpToDate><SharedDoc>false</SharedDoc><HyperlinksChanged>false</HyperlinksChanged><AppVersion>16.0300</AppVersion></Properties>",
+            self.company.as_ref().map(|c| format!("<Company>{}</Company>", escape(c))).unwrap_or_default()
+        );
+        let root_rels = rels_xml(&format!(
+            "<Relationship Id=\"rId1\" Type=\"{REL}/officeDocument\" Target=\"xl/workbook.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/><Relationship Id=\"rId3\" Type=\"{REL}/extended-properties\" Target=\"docProps/app.xml\"/>"
+        ));
+
+        let mut items: Vec<Item<'_>> = vec![
+            Item::New(NewPart::whole("[Content_Types].xml", ct.into_bytes())),
+            Item::New(NewPart::whole("_rels/.rels", root_rels)),
+            Item::New(NewPart::whole("docProps/app.xml", app.into_bytes())),
+            Item::New(NewPart::whole("docProps/core.xml", core.into_bytes())),
+            Item::New(NewPart::whole("xl/workbook.xml", wb.into_bytes())),
+            Item::New(NewPart::whole("xl/_rels/workbook.xml.rels", rels_xml(&wb_rels))),
+            Item::New(NewPart::whole("xl/styles.xml", self.styles.xml(&dxfs))),
+            Item::New(NewPart::whole("xl/theme/theme1.xml", THEME.as_bytes().to_vec())),
+        ];
+        if !sst.is_empty() {
+            items.push(Item::New(NewPart::whole("xl/sharedStrings.xml", sst_xml)));
+        }
+        if any_dynamic {
+            items.push(Item::New(NewPart::whole("xl/metadata.xml", METADATA.as_bytes().to_vec())));
+        }
+        items.extend(parts.into_iter().map(Item::New));
+        write_package(items, self.level)
+    }
+}
+
+fn rels_xml(inner: &str) -> Vec<u8> {
+    format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{inner}</Relationships>").into_bytes()
+}
+
+fn table_xml(t: &Table, id: usize, dxfs: &[Option<u32>]) -> Vec<u8> {
+    let area = t.area.name();
+    let mut x = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<table xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" id=\"{id}\" name=\"{n}\" displayName=\"{n}\" ref=\"{area}\" totalsRowShown=\"0\">",
+        n = escape(&t.name)
+    );
+    if t.autofilter {
+        x.push_str(&format!("<autoFilter ref=\"{area}\"/>"));
+    }
+    x.push_str(&format!("<tableColumns count=\"{}\">", t.columns.len()));
+    for (i, c) in t.columns.iter().enumerate() {
+        x.push_str(&format!("<tableColumn id=\"{}\" name=\"{}\"", i + 1, escape(&table_header_name(&c.header))));
+        if let Some(Some(d)) = dxfs.get(i) {
+            x.push_str(&format!(" dataDxfId=\"{d}\""));
+        }
+        match &c.formula {
+            Some(f) => {
+                let stored = crate::formula::to_file(f, Some(&t.name)).text;
+                x.push_str(&format!("><calculatedColumnFormula>{}</calculatedColumnFormula></tableColumn>", escape(&stored)));
+            }
+            None => x.push_str("/>"),
+        }
+    }
+    x.push_str(&format!(
+        "</tableColumns><tableStyleInfo name=\"{}\" showFirstColumn=\"0\" showLastColumn=\"0\" showRowStripes=\"{}\" showColumnStripes=\"0\"/></table>",
+        escape(&t.style),
+        u8::from(t.banded_rows)
+    ));
+    x.into_bytes()
+}
+
+/// Table column names are stored as shown, except that a line break is written `_x000a_`.
+fn table_header_name(header: &str) -> String {
+    header.replace('\n', "_x000a_")
+}
+
+fn now_w3c() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let (y, m, d) = crate::date::civil_from_days((secs / 86_400) as i64);
+    let rem = secs % 86_400;
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}

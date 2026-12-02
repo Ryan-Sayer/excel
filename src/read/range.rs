@@ -1,0 +1,282 @@
+//! A sheet (or part of one) read into a grid. Values-only reads parse the sheet on every core: one
+//! thread inflates and cuts the XML into runs of whole rows, the others parse them.
+
+use std::sync::Mutex;
+use std::sync::mpsc;
+
+use super::rows::{RowParser, Rows, Slot, split_rows};
+use super::{Value, Workbook};
+use crate::cell::Area;
+use crate::error::Result;
+
+/// A rectangle of cells held in memory: 16 bytes a cell, text shared with the workbook.
+pub struct Range<'wb> {
+    workbook: &'wb Workbook,
+    area: Option<Area>,
+    slots: Vec<Slot>,
+    styles: Vec<u32>,
+    text: String,
+    formulas: Option<Vec<Option<Box<str>>>>,
+}
+
+#[derive(Clone, Copy)]
+struct Found {
+    row: u32,
+    col: u16,
+    style: u32,
+    slot: Slot,
+}
+
+/// What one run of rows gave.
+#[derive(Default)]
+struct Chunk {
+    cells: Vec<Found>,
+    formulas: Vec<Option<Box<str>>>,
+    text: String,
+    unnumbered: bool,
+}
+
+const CHUNK_BYTES: usize = 2 << 20;
+
+fn keep(slot: Slot, row_text: &str, text: &mut String) -> Slot {
+    match slot {
+        Slot::Inline(s, l) => {
+            let start = text.len() as u32;
+            text.push_str(&row_text[s as usize..(s + l) as usize]);
+            Slot::Inline(start, l)
+        }
+        other => other,
+    }
+}
+
+impl<'wb> Range<'wb> {
+    pub(crate) fn read(workbook: &'wb Workbook, part: &str, clip: Option<Area>, formulas: bool) -> Result<Self> {
+        let rows = workbook.rows_of_part(part)?.with_formulas(formulas);
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
+        if formulas || threads < 2 {
+            return Self::read_serial(rows, clip);
+        }
+        match Self::read_parallel(rows, clip, threads)? {
+            Some(range) => Ok(range),
+            // Some row had no number, so rows must be counted in order.
+            None => Self::read_serial(workbook.rows_of_part(part)?, clip),
+        }
+    }
+
+    fn read_serial(mut rows: Rows<'wb>, clip: Option<Area>) -> Result<Self> {
+        let workbook = rows.workbook_ref();
+        let mut chunk = Chunk::default();
+        while let Some(row) = rows.next_row()? {
+            if let Some(a) = clip {
+                if row.index < a.first_row {
+                    continue;
+                }
+                if row.index > a.last_row {
+                    break;
+                }
+            }
+            for cell in row.cells() {
+                if clip.is_some_and(|a| !a.contains(row.index, cell.col)) {
+                    continue;
+                }
+                let slot = match cell.value {
+                    Value::Empty if cell.formula.is_none() => continue,
+                    Value::Empty => Slot::Empty,
+                    Value::Number(n) => Slot::Number(n),
+                    Value::Date(n) => Slot::Date(n),
+                    Value::Bool(b) => Slot::Bool(b),
+                    Value::Error(e) => Slot::Error(super::error_code(e)),
+                    Value::Text(t) => {
+                        let start = chunk.text.len() as u32;
+                        chunk.text.push_str(t);
+                        Slot::Inline(start, t.len() as u32)
+                    }
+                };
+                chunk.cells.push(Found { row: row.index, col: cell.col, style: cell.style, slot });
+                chunk.formulas.push(cell.formula.map(Box::from));
+            }
+        }
+        Ok(Self::assemble(workbook, vec![chunk], clip))
+    }
+
+    fn read_parallel(mut rows: Rows<'wb>, clip: Option<Area>, threads: usize) -> Result<Option<Self>> {
+        let workbook = rows.workbook_ref();
+        // Find the rows first so the prefix is known before workers start.
+        let first = rows.next_chunk(CHUNK_BYTES)?;
+        let prefix = rows.prefix().to_vec();
+        let styles = &workbook.styles;
+        let (job_tx, job_rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(threads * 2);
+        let job_rx = Mutex::new(job_rx);
+        let (done_tx, done_rx) = mpsc::channel::<(usize, Result<Chunk>)>();
+        let produced: Result<()> = std::thread::scope(|s| {
+            for _ in 0..threads - 1 {
+                let done_tx = done_tx.clone();
+                let job_rx = &job_rx;
+                let prefix = &prefix;
+                s.spawn(move || {
+                    loop {
+                        let job = job_rx.lock().expect("job queue").recv();
+                        let Ok((seq, bytes)) = job else { return };
+                        let _ = done_tx.send((seq, parse_chunk(styles, prefix, &bytes, clip)));
+                    }
+                });
+            }
+            drop(done_tx);
+            let mut seq = 0;
+            let mut next = first;
+            let result = loop {
+                let Some(bytes) = next else { break Ok(()) };
+                if job_tx.send((seq, bytes)).is_err() {
+                    break Ok(());
+                }
+                seq += 1;
+                next = match rows.next_chunk(CHUNK_BYTES) {
+                    Ok(n) => n,
+                    Err(e) => break Err(e),
+                };
+            };
+            drop(job_tx);
+            result
+        });
+        produced?;
+        let mut chunks: Vec<(usize, Result<Chunk>)> = done_rx.into_iter().collect();
+        chunks.sort_by_key(|(seq, _)| *seq);
+        let mut out = Vec::with_capacity(chunks.len());
+        for (_, c) in chunks {
+            let c = c?;
+            if c.unnumbered {
+                return Ok(None);
+            }
+            out.push(c);
+        }
+        Ok(Some(Self::assemble(workbook, out, clip)))
+    }
+
+    fn assemble(workbook: &'wb Workbook, chunks: Vec<Chunk>, clip: Option<Area>) -> Self {
+        let area = match clip {
+            Some(a) => Some(a),
+            None => {
+                let mut it = chunks.iter().flat_map(|c| c.cells.iter());
+                it.next().map(|f| {
+                    let mut a = Area::new(f.row, f.col, f.row, f.col);
+                    for f in chunks.iter().flat_map(|c| c.cells.iter()) {
+                        a.first_row = a.first_row.min(f.row);
+                        a.last_row = a.last_row.max(f.row);
+                        a.first_col = a.first_col.min(f.col);
+                        a.last_col = a.last_col.max(f.col);
+                    }
+                    a
+                })
+            }
+        };
+        let n = area.map_or(0, |a| a.height() as usize * a.width() as usize);
+        let with_formulas = chunks.iter().any(|c| c.formulas.iter().any(Option::is_some));
+        let total_text: usize = chunks.iter().map(|c| c.text.len()).sum();
+        let mut range = Range {
+            workbook,
+            area,
+            slots: vec![Slot::Empty; n],
+            styles: vec![0; n],
+            text: String::with_capacity(total_text),
+            formulas: with_formulas.then(|| vec![None; n]),
+        };
+        for chunk in chunks {
+            let base = range.text.len() as u32;
+            range.text.push_str(&chunk.text);
+            let mut formulas = chunk.formulas.into_iter();
+            for f in chunk.cells {
+                let formula = formulas.next().flatten();
+                let Some(i) = range.index(f.row, f.col) else { continue };
+                range.slots[i] = match f.slot {
+                    Slot::Inline(s, l) => Slot::Inline(s + base, l),
+                    other => other,
+                };
+                range.styles[i] = f.style;
+                if let Some(fs) = range.formulas.as_mut() {
+                    fs[i] = formula;
+                }
+            }
+        }
+        range
+    }
+
+    fn index(&self, row: u32, col: u16) -> Option<usize> {
+        let a = self.area?;
+        a.contains(row, col).then(|| (row - a.first_row) as usize * a.width() as usize + (col - a.first_col) as usize)
+    }
+
+    /// The area covered, in sheet coordinates; `None` for an empty sheet.
+    pub fn area(&self) -> Option<Area> {
+        self.area
+    }
+
+    /// The number of rows.
+    pub fn height(&self) -> usize {
+        self.area.map_or(0, |a| a.height() as usize)
+    }
+
+    /// The number of columns.
+    pub fn width(&self) -> usize {
+        self.area.map_or(0, |a| a.width() as usize)
+    }
+
+    /// True when there are no cells.
+    pub fn is_empty(&self) -> bool {
+        self.area.is_none()
+    }
+
+    /// The value at a sheet position (zero-based); `Value::Empty` outside the range.
+    pub fn get(&self, row: u32, col: u16) -> Value<'_> {
+        self.index(row, col).map_or(Value::Empty, |i| self.workbook.value_of(self.slots[i], &self.text))
+    }
+
+    /// The value at a position counted from the range's top-left corner.
+    pub fn at(&self, row: usize, col: usize) -> Value<'_> {
+        match self.area {
+            Some(a) if row < a.height() as usize && col < a.width() as usize => {
+                self.workbook.value_of(self.slots[row * a.width() as usize + col], &self.text)
+            }
+            _ => Value::Empty,
+        }
+    }
+
+    /// The style number at a sheet position.
+    pub fn style(&self, row: u32, col: u16) -> u32 {
+        self.index(row, col).map_or(0, |i| self.styles[i])
+    }
+
+    /// The formula at a sheet position, if read with formulas.
+    pub fn formula(&self, row: u32, col: u16) -> Option<&str> {
+        let i = self.index(row, col)?;
+        self.formulas.as_ref()?[i].as_deref()
+    }
+
+    /// Each row as a vector of values, top to bottom.
+    pub fn rows(&self) -> impl Iterator<Item = Vec<Value<'_>>> + '_ {
+        let w = self.width();
+        (0..self.height()).map(move |r| (0..w).map(|c| self.at(r, c)).collect())
+    }
+}
+
+fn parse_chunk(styles: &super::styles::Styles, prefix: &[u8], bytes: &[u8], clip: Option<Area>) -> Result<Chunk> {
+    let mut parser = RowParser::new(styles, prefix.to_vec(), false);
+    let mut chunk = Chunk::default();
+    for row in split_rows(bytes, prefix) {
+        let index = parser.parse_row(row)?;
+        if parser.unnumbered {
+            chunk.unnumbered = true;
+            return Ok(chunk);
+        }
+        if clip.is_some_and(|a| index < a.first_row || index > a.last_row) {
+            continue;
+        }
+        for c in &parser.cells {
+            if c.slot == Slot::Empty || clip.is_some_and(|a| !a.contains(index, c.col)) {
+                continue;
+            }
+            let slot = keep(c.slot, &parser.text, &mut chunk.text);
+            chunk.cells.push(Found { row: index, col: c.col, style: c.style, slot });
+        }
+    }
+    Ok(chunk)
+}

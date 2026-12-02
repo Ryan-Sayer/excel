@@ -1,0 +1,54 @@
+use std::fmt;
+
+/// Everything that can go wrong reading, writing or editing a workbook.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// The file could not be read or written.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    /// The file is not a ZIP package, or the package is damaged.
+    #[error("not a readable .xlsx package: {0}")]
+    Zip(String),
+    /// A part the workbook needs is missing from the package.
+    #[error("the workbook has no {0}")]
+    MissingPart(String),
+    /// A part's XML could not be understood.
+    #[error("{part}: {message}")]
+    Xml {
+        /// The package part, such as `xl/workbook.xml`.
+        part: String,
+        /// What was wrong.
+        message: String,
+    },
+    /// No sheet has that name.
+    #[error("no sheet is called {0:?}")]
+    NoSuchSheet(String),
+    /// No table has that name.
+    #[error("no table is called {0:?}")]
+    NoSuchTable(String),
+    /// A table has no column with that heading.
+    #[error("table {table:?} has no column {column:?}")]
+    NoSuchColumn {
+        /// The table.
+        table: String,
+        /// The heading asked for.
+        column: String,
+    },
+    /// The request cannot be done safely on this workbook.
+    #[error("{0}")]
+    Unsupported(String),
+    /// A value given to the writer breaks one of Excel's rules (sheet names, cell limits and so on).
+    #[error("{0}")]
+    Invalid(String),
+    /// The file is an encrypted (password-protected) workbook, which is not a ZIP package.
+    #[error("the workbook is password protected")]
+    Encrypted,
+}
+
+/// Shorthand for results in this crate.
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+pub(crate) fn xml_error(part: &str, message: impl fmt::Display) -> Error {
+    Error::Xml { part: part.to_string(), message: message.to_string() }
+}
