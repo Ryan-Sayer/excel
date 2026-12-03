@@ -11,7 +11,7 @@ use std::path::Path;
 
 use memchr::memmem;
 
-use crate::cell::{Area, push_cell_name, push_u32};
+use crate::cell::{Area, MAX_COL, MAX_ROW, push_cell_name, push_u32};
 use crate::error::{Error, Result};
 use crate::package::{WorkbookPart, read_rels, read_workbook};
 use crate::read::{Table, format_number, parse_table};
@@ -86,6 +86,15 @@ impl TableAppend {
     }
 }
 
+/// Refuses what Excel cannot open: numbers that are not finite and text longer than a cell holds.
+fn check_value(value: &NewValue) -> Result<()> {
+    match value {
+        NewValue::Number(n) | NewValue::Date(n) if !n.is_finite() => Err(Error::Invalid(format!("{n} cannot be stored in a cell"))),
+        NewValue::Text(s) if s.chars().count() > 32_767 => Err(Error::Invalid("text over 32,767 characters".into())),
+        _ => Ok(()),
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CellEdit {
     value: NewValue,
@@ -136,10 +145,14 @@ impl Editor {
     pub fn append(&mut self, table: &str, row: TableAppend) -> Result<&mut Self> {
         let t =
             self.tables()?.into_iter().find(|t| t.name.eq_ignore_ascii_case(table)).ok_or_else(|| Error::NoSuchTable(table.to_string()))?;
-        for (column, _) in &row.values {
+        for (column, value) in &row.values {
             if t.column(column).is_none() {
                 return Err(Error::NoSuchColumn { table: t.name.clone(), column: column.clone() });
             }
+            check_value(value)?;
+        }
+        if t.area.last_row as u64 + 1 > MAX_ROW as u64 {
+            return Err(Error::Invalid("the table already reaches the last row of the sheet".into()));
         }
         if t.totals_rows > 0 {
             return Err(Error::Unsupported(format!("table {} has a totals row; adding rows above it is not supported yet", t.name)));
@@ -148,12 +161,18 @@ impl Editor {
         Ok(self)
     }
 
-    /// Sets one cell (zero-based row and column). The cell keeps its style.
+    /// Sets one cell (zero-based row and column). The cell keeps its style; an empty cell takes the
+    /// style of its row or column, as typing in Excel does.
     pub fn set_cell(&mut self, sheet: &str, row: u32, col: u16, value: impl Into<NewValue>) -> Result<&mut Self> {
         if !self.wb.sheets.iter().any(|s| s.name == sheet) {
             return Err(Error::NoSuchSheet(sheet.to_string()));
         }
-        self.cells.push((sheet.to_string(), row, col, value.into()));
+        if row > MAX_ROW || col > MAX_COL {
+            return Err(Error::Invalid(format!("{} is outside the sheet", crate::cell::cell_name(row, col))));
+        }
+        let value = value.into();
+        check_value(&value)?;
+        self.cells.push((sheet.to_string(), row, col, value));
         Ok(self)
     }
 
@@ -542,8 +561,23 @@ fn find_shared_master(xml: &[u8], index: &RowIndex, si: u32) -> Option<(String, 
     None
 }
 
-fn cell_xml(out: &mut Vec<u8>, row: u32, col: u16, style: u32, edit: &CellEdit) {
-    out.extend_from_slice(b"<c r=\"");
+fn open_tag(out: &mut Vec<u8>, prefix: &[u8], name: &[u8]) {
+    out.push(b'<');
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(name);
+}
+
+fn close_tag(out: &mut Vec<u8>, prefix: &[u8], name: &[u8]) {
+    out.extend_from_slice(b"</");
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(name);
+    out.push(b'>');
+}
+
+/// One cell. `prefix` is the namespace prefix the sheet's elements use (`x:` or nothing).
+fn cell_xml(out: &mut Vec<u8>, row: u32, col: u16, style: u32, edit: &CellEdit, prefix: &[u8]) {
+    open_tag(out, prefix, b"c");
+    out.extend_from_slice(b" r=\"");
     push_cell_name(out, row, col);
     out.push(b'"');
     if style != 0 {
@@ -553,37 +587,89 @@ fn cell_xml(out: &mut Vec<u8>, row: u32, col: u16, style: u32, edit: &CellEdit) 
     }
     match &edit.value {
         NewValue::Number(n) | NewValue::Date(n) => {
-            out.extend_from_slice(b"><v>");
+            out.push(b'>');
+            open_tag(out, prefix, b"v");
+            out.push(b'>');
             out.extend_from_slice(format_number(*n).as_bytes());
-            out.extend_from_slice(b"</v></c>");
+            close_tag(out, prefix, b"v");
+            close_tag(out, prefix, b"c");
         }
         NewValue::Text(s) => {
-            out.extend_from_slice(b" t=\"inlineStr\"><is><t");
+            out.extend_from_slice(b" t=\"inlineStr\">");
+            open_tag(out, prefix, b"is");
+            out.push(b'>');
+            open_tag(out, prefix, b"t");
             if s.starts_with(char::is_whitespace) || s.ends_with(char::is_whitespace) {
                 out.extend_from_slice(b" xml:space=\"preserve\"");
             }
             out.push(b'>');
             escape_into(out, s);
-            out.extend_from_slice(b"</t></is></c>");
+            close_tag(out, prefix, b"t");
+            close_tag(out, prefix, b"is");
+            close_tag(out, prefix, b"c");
         }
-        NewValue::Bool(b) => out.extend_from_slice(if *b { b" t=\"b\"><v>1</v></c>" } else { b" t=\"b\"><v>0</v></c>" }),
+        NewValue::Bool(b) => {
+            out.extend_from_slice(b" t=\"b\">");
+            open_tag(out, prefix, b"v");
+            out.extend_from_slice(if *b { b">1" } else { b">0" });
+            close_tag(out, prefix, b"v");
+            close_tag(out, prefix, b"c");
+        }
         NewValue::Blank => out.extend_from_slice(b"/>"),
         NewValue::Formula(_) => {
             let text = edit.stored.as_deref().unwrap_or_default();
-            match &edit.cm {
-                Some(cm) => {
-                    out.extend_from_slice(b" cm=\"");
-                    out.extend_from_slice(cm.as_bytes());
-                    out.extend_from_slice(b"\"><f t=\"array\" ref=\"");
-                    push_cell_name(out, row, col);
-                    out.extend_from_slice(b"\">");
-                }
-                None => out.extend_from_slice(b"><f>"),
+            if let Some(cm) = &edit.cm {
+                out.extend_from_slice(b" cm=\"");
+                out.extend_from_slice(cm.as_bytes());
+                out.push(b'"');
             }
+            out.push(b'>');
+            open_tag(out, prefix, b"f");
+            if edit.cm.is_some() {
+                out.extend_from_slice(b" t=\"array\" ref=\"");
+                push_cell_name(out, row, col);
+                out.push(b'"');
+            }
+            out.push(b'>');
             escape_plain_into(out, text);
-            out.extend_from_slice(b"</f></c>");
+            close_tag(out, prefix, b"f");
+            close_tag(out, prefix, b"c");
         }
     }
+}
+
+/// `<col>` ranges with a style, from the sheet's `<cols>`: (first column, last column, style).
+fn column_styles(head: &[u8]) -> Vec<(u16, u16, u32)> {
+    let mut out = Vec::new();
+    let Some(at) = memmem::find(head, b"cols>") else { return out };
+    let mut r = Reader::new(&head[at.saturating_sub(1)..]);
+    loop {
+        match r.next() {
+            Event::Start(t) | Event::Empty(t) if t.local_name() == b"col" => {
+                let num = |k: &[u8]| t.attr(k).and_then(|v| std::str::from_utf8(v).ok()?.parse::<u32>().ok());
+                if let (Some(min), Some(max), Some(style)) = (num(b"min"), num(b"max"), num(b"style")) {
+                    out.push((min.saturating_sub(1).min(65_535) as u16, max.saturating_sub(1).min(65_535) as u16, style));
+                }
+            }
+            Event::End(n) if local(n) == b"cols" => break,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The style a new cell with no style of its own takes: its row's when the row is formatted, else its column's.
+fn inherited_style(cols: &[(u16, u16, u32)], row_style: Option<u32>, col: u16) -> u32 {
+    row_style.or_else(|| cols.iter().find(|(a, b, _)| (*a..=*b).contains(&col)).map(|c| c.2)).unwrap_or(0)
+}
+
+/// The style of a row that has `customFormat`, from its start tag.
+fn row_style_of(tag: &[u8]) -> Option<u32> {
+    let mut r = Reader::new(tag);
+    let (Event::Start(t) | Event::Empty(t)) = r.next() else { return None };
+    let on = t.attr(b"customFormat").is_some_and(|v| matches!(v, b"1" | b"true"));
+    if !on { None } else { t.attr(b"s").and_then(|v| std::str::from_utf8(v).ok()?.parse().ok()) }
 }
 
 /// Rewrites the rows that change and leaves every other byte alone.
@@ -601,6 +687,7 @@ fn splice_sheet(xml: &[u8], edits: &BTreeMap<u32, BTreeMap<u16, CellEdit>>, grow
     }
     // Before the rows: grow <dimension> to take in the new cells.
     let head = &xml[..index.data_start];
+    let cols = column_styles(head);
     out.extend_from_slice(&grow_dimension(head, min_row, max_row, min_col, max_col));
     let prefix = index.row_open[1..index.row_open.len() - 3].to_vec();
     let mut row_buf = Vec::new();
@@ -610,7 +697,7 @@ fn splice_sheet(xml: &[u8], edits: &BTreeMap<u32, BTreeMap<u16, CellEdit>>, grow
         out.extend_from_slice(&prefix);
         out.extend_from_slice(b"sheetData>");
         for (&r, cells) in edits {
-            new_row(&mut row_buf, r, cells, &prefix);
+            new_row(&mut row_buf, r, cells, &prefix, &cols);
             out.extend_from_slice(&row_buf);
         }
         out.extend_from_slice(b"</");
@@ -625,14 +712,14 @@ fn splice_sheet(xml: &[u8], edits: &BTreeMap<u32, BTreeMap<u16, CellEdit>>, grow
             Ok(i) => {
                 let span = index.rows[i];
                 out.extend_from_slice(&xml[cursor..span.start]);
-                rewrite_row(&mut row_buf, &xml[span.start..span.end], r, cells, &prefix)?;
+                rewrite_row(&mut row_buf, &xml[span.start..span.end], r, cells, &prefix, &cols)?;
                 out.extend_from_slice(&row_buf);
                 cursor = span.end;
             }
             Err(i) => {
                 let at = index.rows.get(i).map_or(index.data_end, |s| s.start);
                 out.extend_from_slice(&xml[cursor..at]);
-                new_row(&mut row_buf, r, cells, &prefix);
+                new_row(&mut row_buf, r, cells, &prefix, &cols);
                 out.extend_from_slice(&row_buf);
                 cursor = at;
             }
@@ -647,7 +734,7 @@ fn splice_sheet(xml: &[u8], edits: &BTreeMap<u32, BTreeMap<u16, CellEdit>>, grow
     Ok(out)
 }
 
-fn new_row(out: &mut Vec<u8>, r: u32, cells: &BTreeMap<u16, CellEdit>, prefix: &[u8]) {
+fn new_row(out: &mut Vec<u8>, r: u32, cells: &BTreeMap<u16, CellEdit>, prefix: &[u8], cols: &[(u16, u16, u32)]) {
     out.clear();
     out.push(b'<');
     out.extend_from_slice(prefix);
@@ -655,14 +742,21 @@ fn new_row(out: &mut Vec<u8>, r: u32, cells: &BTreeMap<u16, CellEdit>, prefix: &
     push_u32(out, r + 1);
     out.extend_from_slice(b"\">");
     for (&c, edit) in cells {
-        cell_xml(out, r, c, edit.style.unwrap_or(0), edit);
+        cell_xml(out, r, c, edit.style.unwrap_or_else(|| inherited_style(cols, None, c)), edit, prefix);
     }
     out.extend_from_slice(b"</");
     out.extend_from_slice(prefix);
     out.extend_from_slice(b"row>");
 }
 
-fn rewrite_row(out: &mut Vec<u8>, row: &[u8], r: u32, cells: &BTreeMap<u16, CellEdit>, prefix: &[u8]) -> Result<()> {
+fn rewrite_row(
+    out: &mut Vec<u8>,
+    row: &[u8],
+    r: u32,
+    cells: &BTreeMap<u16, CellEdit>,
+    prefix: &[u8],
+    cols: &[(u16, u16, u32)],
+) -> Result<()> {
     out.clear();
     // Trailing whitespace after </row> belongs to the gap, not the row.
     let trimmed_len = row.iter().rposition(|b| !b.is_ascii_whitespace()).map_or(0, |i| i + 1);
@@ -680,6 +774,8 @@ fn rewrite_row(out: &mut Vec<u8>, row: &[u8], r: u32, cells: &BTreeMap<u16, Cell
     let tag_end = memchr::memchr(b'>', row).unwrap_or(0);
     let self_closing = row[tag_end - 1] == b'/';
     let tag = &row[..if self_closing { tag_end - 1 } else { tag_end }];
+    let row_style = row_style_of(&row[..=tag_end]);
+    let new_style = |col: u16, edit: &CellEdit| edit.style.unwrap_or_else(|| inherited_style(cols, row_style, col));
     out.extend_from_slice(&drop_attr(tag, b"spans"));
     out.push(b'>');
     let mut pending = cells.iter().peekable();
@@ -688,19 +784,19 @@ fn rewrite_row(out: &mut Vec<u8>, row: &[u8], r: u32, cells: &BTreeMap<u16, Cell
             if col >= c.col {
                 break;
             }
-            cell_xml(out, r, col, edit.style.unwrap_or(0), edit);
+            cell_xml(out, r, col, new_style(col, edit), edit, prefix);
             pending.next();
         }
         match pending.peek() {
             Some(&(&col, edit)) if col == c.col => {
-                cell_xml(out, r, col, edit.style.unwrap_or(c.style), edit);
+                cell_xml(out, r, col, edit.style.unwrap_or(c.style), edit, prefix);
                 pending.next();
             }
             _ => out.extend_from_slice(&row[c.start..c.end]),
         }
     }
     for (&col, edit) in pending {
-        cell_xml(out, r, col, edit.style.unwrap_or(0), edit);
+        cell_xml(out, r, col, new_style(col, edit), edit, prefix);
     }
     out.extend_from_slice(b"</");
     out.extend_from_slice(prefix);
