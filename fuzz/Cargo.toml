@@ -1,0 +1,54 @@
+[package]
+name = "excel-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+crc32fast = "1.5.0"
+excel = { path = "..", features = ["serde", "chrono"] }
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
+libfuzzer-sys = "0.4.10"
+
+# Kept out of the crate's own build: `cargo fuzz` runs it on its own.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "open"
+path = "fuzz_targets/open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sheet_parts"
+path = "fuzz_targets/sheet_parts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "edit"
+path = "fuzz_targets/edit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "formula"
+path = "fuzz_targets/formula.rs"
+test = false
+doc = false
+bench = false
+
+# Writes the starting corpus (made-up workbooks only): cargo run --bin seeds -- corpus
+[[bin]]
+name = "seeds"
+path = "src/seeds.rs"
+test = false
+doc = false
+bench = false

@@ -9,7 +9,7 @@ repository = "https://github.com/Ryan-Sayer/excel"
 readme = "README.md"
 keywords = ["excel", "xlsx", "xls", "spreadsheet", "workbook"]
 categories = ["parser-implementations", "encoding"]
-exclude = ["tests/private/*"]
+exclude = ["tests/private/*", "fuzz/"]
 
 [dependencies]
 chrono = { version = "0.4.41", default-features = false, optional = true }
