@@ -1,6 +1,11 @@
 //! Rows into your own types with [serde](https://serde.rs) (the `serde` feature).
 //!
-//! ```no_run
+//! The first row of a sheet is the headings, and each later row becomes one value of your type.
+//! [`Range::deserialize`] does it for a sheet in memory; [`Row::headings`] and [`Row::deserialize`]
+//! do it while streaming a sheet too big for memory. The
+//! [guide chapter](crate::guide::serde) has more examples.
+//!
+//! ```
 //! # #[cfg(feature = "serde")] {
 //! #[derive(serde::Deserialize)]
 //! struct Sale<'a> {
@@ -11,12 +16,20 @@
 //!     #[serde(rename = "Note")]
 //!     note: Option<String>, // empty cells are None
 //! }
+//! # let bytes = {
+//! #     let mut w = excel::write::Workbook::new();
+//! #     let id = w.add_sheet("Data")?;
+//! #     let s = w.sheet(id);
+//! #     s.write(0, 0, "Customer", None)?.write(0, 1, "Amount", None)?.write(0, 2, "Note", None)?;
+//! #     s.write(1, 0, "Example Traders", None)?.write(1, 1, 710.49, None)?;
+//! #     w.to_bytes()?
+//! # };
 //!
-//! let book = excel::Workbook::open("sales.xlsx")?;
+//! let book = excel::Workbook::from_bytes(bytes)?; // or Workbook::open("sales.xlsx")?
 //! let range = book.range("Data")?;
 //! for sale in range.deserialize::<Sale>() {
 //!     let sale = sale?;
-//!     println!("{} {}", sale.customer, sale.amount);
+//!     assert_eq!((sale.customer, sale.amount, sale.note), ("Example Traders", 710.49, None));
 //! }
 //! # }
 //! # Ok::<(), excel::Error>(())
@@ -32,8 +45,10 @@
 //! - strings take anything, written as [`Value::to_text`] does;
 //! - `Option` is `None` for an empty cell or empty text;
 //! - `bool` takes TRUE/FALSE, 1/0 and the text `true`/`false`;
-//! - a cell holding an error such as `#N/A` fails, unless the field is an `Option`
-//!   wrapped in `#[serde(default, deserialize_with = …)]` of your own.
+//! - a cell holding an error such as `#N/A` fails with a message saying so, whatever the field's type
+//!   (even `Option`). A column you do not declare is ignored, so errors there do no harm, and a field
+//!   of type [`serde::de::IgnoredAny`] accepts anything. To use such cells, read them yourself with
+//!   [`Range::get`] and match on [`Value::Error`].
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -315,7 +330,9 @@ impl<'de> SeqAccess<'de> for RowSeq<'_, 'de> {
 
 // ---- public entry points -------------------------------------------------------------------------
 
-/// The rows of a [`Range`] as `T`, from [`Range::deserialize`].
+/// The rows of a [`Range`] as `T`, from [`Range::deserialize`]: an iterator of `Result<T>`, one for
+/// each row after the headings. Rows with nothing in them are skipped. After an error the iterator
+/// carries on with the next row.
 pub struct RangeRows<'de, T> {
     range: &'de Range<'de>,
     headings: Vec<String>,
@@ -349,7 +366,43 @@ impl<'wb> Range<'wb> {
     /// Each row after the first as a `T`, with the first row's headings naming the columns.
     /// Needs the `serde` feature; see [the module docs](crate::de) for how cells convert.
     ///
-    /// `T` may borrow text from the workbook (`&str` fields) instead of copying it.
+    /// `T` may borrow text from the workbook (`&str` fields) instead of copying it. Collect into
+    /// `excel::Result<Vec<T>>` to stop at the first bad row, or loop and handle each `Result`. An
+    /// error is [`Error::Deserialize`], with the row as Excel numbers it and the column named.
+    ///
+    /// Struct fields are matched to the headings by name (trimmed); tuples and `Vec`s take the columns
+    /// in order. For a range made with [`Workbook::range_in`](crate::Workbook::range_in), the first row
+    /// of the area is the headings.
+    ///
+    /// ```
+    /// use serde::Deserialize;
+    /// # let bytes = {
+    /// #     let mut w = excel::write::Workbook::new();
+    /// #     let id = w.add_sheet("Data")?;
+    /// #     let s = w.sheet(id);
+    /// #     s.write(0, 0, "Item", None)?.write(0, 1, "Qty", None)?;
+    /// #     s.write(1, 0, "Pen", None)?.write(1, 1, 3.0, None)?;
+    /// #     s.write(2, 0, "Ruler", None)?.write(2, 1, 2.5, None)?;
+    /// #     w.to_bytes()?
+    /// # };
+    /// #[derive(Deserialize)]
+    /// struct Line<'a> {
+    ///     #[serde(rename = "Item")]
+    ///     item: &'a str,
+    ///     #[serde(rename = "Qty")]
+    ///     qty: f64,
+    /// }
+    ///
+    /// let book = excel::Workbook::from_bytes(bytes)?;
+    /// let range = book.range("Data")?;
+    /// let lines: Vec<Line> = range.deserialize().collect::<excel::Result<_>>()?;
+    /// assert_eq!((lines[1].item, lines[1].qty), ("Ruler", 2.5));
+    ///
+    /// // By position, into tuples:
+    /// let pairs: Vec<(String, f64)> = range.deserialize().collect::<excel::Result<_>>()?;
+    /// assert_eq!(pairs[0], ("Pen".to_string(), 3.0));
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn deserialize<'de, T: de::Deserialize<'de>>(&'de self) -> RangeRows<'de, T>
     where
         'wb: 'de,
@@ -371,6 +424,20 @@ impl<'r> Row<'r> {
     /// The row's cells as headings, one per column from column A: trimmed text, `""` for empty
     /// cells. Read a sheet's heading row with this, then pass it to [`Row::deserialize`] for each
     /// row after it. Needs the `serde` feature.
+    ///
+    /// ```
+    /// # let bytes = {
+    /// #     let mut w = excel::write::Workbook::new();
+    /// #     let id = w.add_sheet("Data")?;
+    /// #     w.sheet(id).write(0, 0, " Item ", None)?.write(0, 2, "Qty", None)?;
+    /// #     w.to_bytes()?
+    /// # };
+    /// let book = excel::Workbook::from_bytes(bytes)?;
+    /// let mut rows = book.rows("Data")?;
+    /// let headings = rows.next_row()?.expect("a heading row").headings();
+    /// assert_eq!(headings, ["Item", "", "Qty"]);
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn headings(&self) -> Vec<String> {
         let last = self.cells().last().map_or(0, |c| usize::from(c.col) + 1);
         (0..last).map(|c| heading(self.get(c as u16))).collect()
@@ -379,6 +446,38 @@ impl<'r> Row<'r> {
     /// The row as a `T`, its columns named by `headings` (from [`Row::headings`]; index 0 is
     /// column A). This is for streaming big sheets with [`Workbook::rows`](crate::Workbook::rows);
     /// for a sheet that fits in memory, [`Range::deserialize`] is simpler. Needs the `serde` feature.
+    ///
+    /// `&str` fields borrow from the row, so use them before asking for the next row. Blank rows are
+    /// not skipped here. Errors are [`Error::Deserialize`] with the row number as Excel shows it.
+    ///
+    /// ```
+    /// use serde::Deserialize;
+    /// # let bytes = {
+    /// #     let mut w = excel::write::Workbook::new();
+    /// #     let id = w.add_sheet("Data")?;
+    /// #     let s = w.sheet(id);
+    /// #     s.write(0, 0, "Item", None)?.write(0, 1, "Qty", None)?;
+    /// #     s.write(1, 0, "Pen", None)?.write(1, 1, 3.0, None)?;
+    /// #     s.write(2, 0, "Ruler", None)?.write(2, 1, 12.0, None)?;
+    /// #     w.to_bytes()?
+    /// # };
+    /// #[derive(Deserialize)]
+    /// struct Line {
+    ///     #[serde(rename = "Qty")]
+    ///     qty: u32,
+    /// }
+    ///
+    /// let book = excel::Workbook::from_bytes(bytes)?;
+    /// let mut rows = book.rows("Data")?;
+    /// let headings = rows.next_row()?.expect("a heading row").headings();
+    /// let mut total = 0;
+    /// while let Some(row) = rows.next_row()? {
+    ///     let line: Line = row.deserialize(&headings)?;
+    ///     total += line.qty;
+    /// }
+    /// assert_eq!(total, 15);
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn deserialize<T: de::Deserialize<'r>>(&self, headings: &[String]) -> Result<T> {
         let mut values = vec![Value::Empty; headings.len()];
         for cell in self.cells() {

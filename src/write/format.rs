@@ -1,21 +1,32 @@
-//! Cell formats and the style sheet they become.
+//! Cell formats and the style sheet they become: [`Format`] describes how a cell looks, and
+//! [`Workbook::add_format`](super::Workbook::add_format) turns it into a [`FormatId`] cells use.
 
 use std::collections::HashMap;
 
 use crate::error::{Error, Result};
 use crate::escape::escape_plain_into;
 
-/// An RGB colour.
+/// An RGB colour, held as `0xRRGGBB`.
+///
+/// ```
+/// use excel::write::Color;
+///
+/// assert_eq!(Color::rgb(0x1F3864), Color::hex("#1F3864"));
+/// assert_eq!(Color::hex("ffffff"), Color::WHITE);
+/// assert_eq!(Color::hex("not a colour"), Color::BLACK);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Color(pub u32);
 
 impl Color {
-    /// From `0xRRGGBB`.
+    /// From `0xRRGGBB`. Anything above the low 24 bits is dropped.
     pub const fn rgb(rgb: u32) -> Self {
         Color(rgb & 0xFF_FFFF)
     }
 
-    /// From `"#1F3864"` or `"1F3864"`. Anything unreadable is black.
+    /// From `"#1F3864"` or `"1F3864"` (six hex digits, any case). Anything it cannot read, including
+    /// the three-digit form `#FFF`, comes out wrong or black rather than as an error, so check
+    /// colours you take from users.
     pub fn hex(text: &str) -> Self {
         Color(u32::from_str_radix(text.trim_start_matches('#'), 16).unwrap_or(0) & 0xFF_FFFF)
     }
@@ -30,37 +41,50 @@ impl Color {
     }
 }
 
-/// Horizontal alignment.
+/// Horizontal alignment, for [`Format::align`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(missing_docs)]
 pub enum Align {
+    /// Against the left edge of the cell.
     Left,
+    /// Centred in the cell.
     Center,
+    /// Against the right edge of the cell.
     Right,
+    /// Repeat the cell's text to fill its width.
     Fill,
+    /// Spread lines of wrapped text to fill the width, as in a justified paragraph.
     Justify,
+    /// Centred across the selected cells, without merging them (Excel's "Center Across Selection").
     CenterAcross,
 }
 
-/// Vertical alignment.
+/// Vertical alignment, for [`Format::valign`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(missing_docs)]
 pub enum VAlign {
+    /// Against the top of the cell.
     Top,
+    /// Centred between the top and bottom.
     Center,
+    /// Against the bottom of the cell (Excel's default).
     Bottom,
 }
 
-/// Border line styles.
+/// Border line styles, for [`Format::border`] and [`Format::border_bottom`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(missing_docs)]
 pub enum BorderStyle {
+    /// A thin continuous line.
     Thin,
+    /// A medium continuous line.
     Medium,
+    /// A thick continuous line.
     Thick,
+    /// A dashed line.
     Dashed,
+    /// A dotted line.
     Dotted,
+    /// A double line.
     Double,
+    /// The thinnest line Excel draws.
     Hair,
 }
 
@@ -81,11 +105,28 @@ impl BorderStyle {
 /// How a cell looks: font, fill, number format, alignment and border. Build one with the methods,
 /// register it with [`super::Workbook::add_format`], and use the [`FormatId`] it gives back.
 ///
+/// Each method takes `self` and gives it back, so they chain. A `Format` you do not register does
+/// nothing; the same format registered twice gives the same id. Two formats are equal when they set the
+/// same things, so they are cheap to compare and to keep in a table.
+///
 /// ```
-/// use excel::write::{Color, Format};
+/// use excel::write::{Color, Format, Workbook};
+///
 /// let money = Format::new().num_format("#,##0.00;[Red]-#,##0.00");
 /// let heading = Format::new().bold().font_color(Color::WHITE).fill(Color::hex("#1F3864"));
+///
+/// let mut book = Workbook::new();
+/// let money = book.add_format(money);
+/// let heading = book.add_format(heading);
+/// let id = book.add_sheet("Data")?;
+/// book.sheet(id).write(0, 0, "Total", Some(heading))?.write(1, 0, 1234.5, Some(money))?;
+/// # Ok::<(), excel::Error>(())
 /// ```
+///
+/// Formats are also used for [conditional formatting](super::Worksheet::conditional_format), for the
+/// fonts of [rich text](super::Worksheet::write_rich) and for
+/// [table columns](super::TableColumn::format). Only some parts of a format apply in each place; the
+/// [writing chapter](crate::guide::writing) says which.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Format {
     font_name: Option<String>,
@@ -106,81 +147,108 @@ pub struct Format {
     border_bottom: Option<(BorderStyle, Option<Color>)>,
 }
 
-#[allow(missing_docs)]
 impl Format {
-    /// The default look (Calibri 11, General).
+    /// The default look (Calibri 11, General, no fill or border). The same as `Format::default()`.
     pub fn new() -> Self {
         Format::default()
     }
+
+    /// The typeface, such as `"Arial"`. It must be 1 to 31 characters, or saving fails with
+    /// [`Error::Invalid`]. The default is Calibri.
     pub fn font(mut self, name: &str) -> Self {
         self.font_name = Some(name.to_string());
         self
     }
-    /// Excel takes 1 to 409 points; anything outside is brought in line, and a size that is not a
-    /// number is ignored.
+    /// The font size in points. Excel takes 1 to 409; anything outside is brought in line, and a size
+    /// that is not a number is ignored. The default is 11.
     pub fn font_size(mut self, points: f64) -> Self {
         if points.is_finite() {
             self.font_size = Some((points.clamp(1.0, 409.0) * 100.0).round() as u32);
         }
         self
     }
+    /// Bold text.
     pub fn bold(mut self) -> Self {
         self.bold = true;
         self
     }
+    /// Italic text.
     pub fn italic(mut self) -> Self {
         self.italic = true;
         self
     }
+    /// Underlined text (a single underline).
     pub fn underline(mut self) -> Self {
         self.underline = true;
         self
     }
+    /// Text with a line through it.
     pub fn strikeout(mut self) -> Self {
         self.strike = true;
         self
     }
+    /// The text colour.
     pub fn font_color(mut self, color: Color) -> Self {
         self.font_color = Some(color);
         self
     }
-    /// A solid background colour.
+    /// A solid background colour. There are no patterns or gradients.
     pub fn fill(mut self, color: Color) -> Self {
         self.fill = Some(color);
         self
     }
-    /// A number format code, such as `#,##0.00`, `0%` or `dd mmm yyyy`.
+    /// A number format code, such as `#,##0.00`, `0%` or `dd mmm yyyy`. The ones Excel has built in are
+    /// stored by number and anything else as a custom format. The code is not checked, only its length
+    /// (at most 255 characters, or saving fails with [`Error::Invalid`]). A format code is how a date
+    /// shows as a date: give date cells one.
     pub fn num_format(mut self, code: &str) -> Self {
         self.num_format = Some(code.to_string());
         self
     }
+    /// Horizontal alignment: left, centre, right, fill, justify or centre across selection.
     pub fn align(mut self, align: Align) -> Self {
         self.align = Some(align);
         self
     }
+    /// Vertical alignment: top, centre or bottom.
     pub fn valign(mut self, valign: VAlign) -> Self {
         self.valign = Some(valign);
         self
     }
+    /// Wrap long text onto more lines instead of running it past the cell.
     pub fn wrap(mut self) -> Self {
         self.wrap = true;
         self
     }
+    /// Indent the text by `level` steps from the cell's edge (as Excel's Increase Indent button).
     pub fn indent(mut self, level: u8) -> Self {
         self.indent = level;
         self
     }
-    /// The same border on all four sides.
+    /// The same border on all four sides, in a line `style` and, if given, a colour (`None` is
+    /// automatic, which is black).
     pub fn border(mut self, style: BorderStyle, color: Option<Color>) -> Self {
         self.border = Some((style, color));
         self
     }
+    /// A border on the bottom edge, such as a double line under a heading. When a [`border`](Format::border)
+    /// is set too, this takes the place of it on the bottom edge only.
     pub fn border_bottom(mut self, style: BorderStyle, color: Option<Color>) -> Self {
         self.border_bottom = Some((style, color));
         self
     }
 
-    /// Lays `other` over this one: anything `other` sets wins.
+    /// Lays `other` over this one and gives the result: anything `other` sets wins, and bold, italic,
+    /// underline, strikeout and wrap stay on if either has them. Use it to build "money, but bold" from
+    /// two parts.
+    ///
+    /// ```
+    /// use excel::write::Format;
+    ///
+    /// let money = Format::new().num_format("#,##0.00");
+    /// let bold = Format::new().bold();
+    /// assert_eq!(money.merged_with(&bold), Format::new().num_format("#,##0.00").bold());
+    /// ```
     pub fn merged_with(&self, other: &Format) -> Format {
         Format {
             font_name: other.font_name.clone().or_else(|| self.font_name.clone()),
@@ -202,7 +270,9 @@ impl Format {
     }
 }
 
-/// A registered format: the cell style number in the file.
+/// A registered format, given by [`Workbook::add_format`](super::Workbook::add_format): the cell
+/// style number in the file. Pass it as the `format` argument when writing cells. It only means
+/// something in the workbook that made it, and `FormatId::default()` is the default look.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct FormatId(pub(crate) u32);
 

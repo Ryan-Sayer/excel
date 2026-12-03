@@ -1,4 +1,18 @@
 //! Cell addresses: `A1` and zero-based (row, column) pairs.
+//!
+//! Everywhere in this crate rows and columns count from **zero**: `(0, 0)` is `A1`, and `(1, 2)` is
+//! `C2`. This module converts between that and the `A1` text Excel shows, and has [`Area`], a
+//! rectangle of cells.
+//!
+//! ```
+//! use excel::cell::{cell_name, col_name, parse_cell};
+//!
+//! assert_eq!(cell_name(0, 0), "A1");
+//! assert_eq!(cell_name(9, 27), "AB10");
+//! assert_eq!(col_name(16_383), "XFD"); // Excel's last column
+//! assert_eq!(parse_cell("$C$3")?, (2, 2));
+//! # Ok::<(), excel::Error>(())
+//! ```
 
 use crate::error::{Error, Result};
 
@@ -8,6 +22,11 @@ pub const MAX_ROW: u32 = 1_048_575;
 pub const MAX_COL: u16 = 16_383;
 
 /// Column letters for a zero-based column: 0 is `A`, 27 is `AB`.
+///
+/// ```
+/// assert_eq!(excel::cell::col_name(0), "A");
+/// assert_eq!(excel::cell::col_name(26), "AA");
+/// ```
 pub fn col_name(col: u16) -> String {
     let mut buf = [0u8; 3];
     let n = col_letters(col, &mut buf);
@@ -27,6 +46,11 @@ pub(crate) fn col_letters(col: u16, buf: &mut [u8; 3]) -> usize {
 }
 
 /// `A1`-style address of a zero-based cell.
+///
+/// ```
+/// assert_eq!(excel::cell::cell_name(0, 0), "A1");
+/// assert_eq!(excel::cell::cell_name(1_048_575, 16_383), "XFD1048576");
+/// ```
 pub fn cell_name(row: u32, col: u16) -> String {
     format!("{}{}", col_name(col), row + 1)
 }
@@ -53,7 +77,22 @@ pub(crate) fn push_u32(out: &mut Vec<u8>, mut n: u32) {
     out.extend_from_slice(&buf[i..]);
 }
 
-/// Reads an `A1` address (dollar signs allowed) into a zero-based (row, column).
+/// Reads an `A1` address (dollar signs allowed, any case) into a zero-based `(row, column)`.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] when the text is not a cell address or is past Excel's last cell
+/// ([`MAX_ROW`], [`MAX_COL`]).
+///
+/// ```
+/// use excel::cell::parse_cell;
+///
+/// assert_eq!(parse_cell("B3")?, (2, 1));
+/// assert_eq!(parse_cell("$w$52058")?, (52057, 22));
+/// assert!(parse_cell("A0").is_err()); // rows start at 1 in A1 notation
+/// assert!(parse_cell("XFE1").is_err()); // past column XFD
+/// # Ok::<(), excel::Error>(())
+/// ```
 pub fn parse_cell(text: &str) -> Result<(u32, u16)> {
     parse_cell_bytes(text.as_bytes()).ok_or_else(|| Error::Invalid(format!("{text:?} is not a cell address")))
 }
@@ -106,7 +145,25 @@ pub(crate) fn parse_col_prefix(b: &[u8]) -> Option<u16> {
     (n > 0 && n <= 3 && col >= 1).then(|| (col - 1) as u16)
 }
 
-/// A rectangle of cells, zero-based and inclusive.
+/// A rectangle of cells, zero-based, with both ends included.
+///
+/// `Area::new(0, 0, 2, 1)` is `A1:B3`: rows 0 to 2 and columns 0 to 1. It is used to ask for part
+/// of a sheet ([`Workbook::range_in`](crate::Workbook::range_in)), to describe where a table or
+/// merged area is, and to say where a writer feature goes.
+///
+/// An `Area` does not check itself: build it with the first row and column **not after** the last
+/// ones. [`Area::parse`] puts the corners in order for you.
+///
+/// ```
+/// use excel::Area;
+///
+/// let area = Area::new(1, 1, 9, 3);
+/// assert_eq!(area.name(), "B2:D10");
+/// assert_eq!(area, Area::parse("B2:D10")?);
+/// assert_eq!((area.height(), area.width()), (9, 3));
+/// assert!(area.contains(5, 2) && !area.contains(0, 0));
+/// # Ok::<(), excel::Error>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Area {
     /// Top row.
@@ -120,12 +177,28 @@ pub struct Area {
 }
 
 impl Area {
-    /// An area from its corners.
+    /// An area from its corners, all zero-based: the top-left cell is `(first_row, first_col)` and
+    /// the bottom-right is `(last_row, last_col)`. Both are inside the area.
     pub fn new(first_row: u32, first_col: u16, last_row: u32, last_col: u16) -> Self {
         Area { first_row, first_col, last_row, last_col }
     }
 
-    /// Reads `A1:W52058` (or a single cell, `B3`).
+    /// Reads `A1:W52058` (or a single cell, `B3`). Dollar signs are allowed and any case. The corners
+    /// may come in either order (`D4:A1` is `A1:D4`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when either end is not a cell address.
+    ///
+    /// ```
+    /// use excel::Area;
+    ///
+    /// assert_eq!(Area::parse("$A$1:C3")?, Area::new(0, 0, 2, 2));
+    /// assert_eq!(Area::parse("c3:a1")?, Area::new(0, 0, 2, 2));
+    /// assert_eq!(Area::parse("B3")?, Area::new(2, 1, 2, 1)); // one cell
+    /// assert!(Area::parse("A1:").is_err());
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn parse(text: &str) -> Result<Self> {
         let (a, b) = text.split_once(':').unwrap_or((text, text));
         let (r0, c0) = parse_cell(a)?;
@@ -142,17 +215,25 @@ impl Area {
         }
     }
 
-    /// Whether a cell lies inside.
+    /// Whether the cell at `(row, col)` lies inside the area, edges included.
     pub fn contains(&self, row: u32, col: u16) -> bool {
         (self.first_row..=self.last_row).contains(&row) && (self.first_col..=self.last_col).contains(&col)
     }
 
-    /// The number of rows.
+    /// The number of rows the area covers.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, when `last_row` is before `first_row`.
     pub fn height(&self) -> u32 {
         (self.last_row - self.first_row).saturating_add(1)
     }
 
-    /// The number of columns.
+    /// The number of columns the area covers.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, when `last_col` is before `first_col`.
     pub fn width(&self) -> u16 {
         self.last_col - self.first_col + 1
     }

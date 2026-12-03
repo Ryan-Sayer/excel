@@ -1,11 +1,12 @@
-//! Charts on a worksheet.
+//! Charts on a worksheet: build a [`Chart`] of a [`ChartKind`] from one or more [`Series`] and put it
+//! on a sheet with [`Worksheet::insert_chart`](super::Worksheet::insert_chart).
 
 use super::format::Color;
 use crate::cell::parse_cell_bytes;
 use crate::error::{Error, Result};
 use crate::escape::escape;
 
-/// The kind of chart.
+/// The kind of chart, for [`Chart::new`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChartKind {
     /// Vertical bars.
@@ -104,6 +105,33 @@ impl Series {
 
 /// A chart to put on a sheet with [`super::Worksheet::insert_chart`]. Excel reads the series
 /// ranges itself, so the chart follows the cells.
+///
+/// Make one with [`Chart::new`], then chain the methods. It is 480 by 288 pixels with the legend on the
+/// right unless you say otherwise.
+///
+/// ```
+/// use excel::write::{Chart, ChartKind, Grouping, Legend, Series, Workbook};
+///
+/// let mut book = Workbook::new();
+/// let id = book.add_sheet("Data")?;
+/// let sheet = book.sheet(id);
+/// sheet.write(0, 1, "Widgets", None)?.write(0, 2, "Gadgets", None)?;
+/// for (i, m) in ["Jan", "Feb", "Mar"].iter().enumerate() {
+///     let r = i as u32 + 1;
+///     sheet.write(r, 0, *m, None)?.write(r, 1, f64::from(r) * 3.0, None)?.write(r, 2, f64::from(r) * 2.0, None)?;
+/// }
+/// let chart = Chart::new(ChartKind::Column)
+///     .title("Sales by month")
+///     .series(Series::new("B2:B4").name_from("B1").categories("A2:A4"))
+///     .series(Series::new("C2:C4").name_from("C1").categories("A2:A4"))
+///     .grouping(Grouping::Stacked)
+///     .legend(Legend::Bottom)
+///     .x_axis_title("Month")
+///     .y_axis_title("Units")
+///     .size(600, 340);
+/// sheet.insert_chart(1, 4, chart)?;
+/// # Ok::<(), excel::Error>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct Chart {
     pub(crate) kind: ChartKind,
@@ -121,7 +149,8 @@ pub struct Chart {
 }
 
 impl Chart {
-    /// An empty chart of one kind, 480 by 288 pixels.
+    /// An empty chart of one kind, 480 by 288 pixels. Add at least one [`series`](Chart::series), or
+    /// [`Worksheet::insert_chart`](super::Worksheet::insert_chart) refuses it.
     pub fn new(kind: ChartKind) -> Self {
         Chart {
             kind,
@@ -145,7 +174,7 @@ impl Chart {
         self
     }
 
-    /// Adds a series.
+    /// Adds a series. A pie draws only the first; a doughnut draws one ring for each.
     pub fn series(mut self, series: Series) -> Self {
         self.series.push(series);
         self
@@ -175,7 +204,7 @@ impl Chart {
         self
     }
 
-    /// The size in pixels.
+    /// The size in pixels (at least 1 each way). The default is 480 by 288.
     pub fn size(mut self, width: u32, height: u32) -> Self {
         self.width = width.max(1);
         self.height = height.max(1);
@@ -189,7 +218,7 @@ impl Chart {
         self
     }
 
-    /// Alternative text for screen readers.
+    /// Alternative text for screen readers (Excel's "Alt Text" box).
     pub fn alt_text(mut self, text: &str) -> Self {
         self.alt_text = Some(text.to_string());
         self

@@ -1,10 +1,12 @@
-//! Pictures on a worksheet.
+//! Pictures on a worksheet: make an [`Image`] from a PNG, JPEG or GIF and put it on a sheet with
+//! [`Worksheet::insert_image`](super::Worksheet::insert_image).
 
 use std::path::Path;
 
 use crate::error::{Error, Result};
 
-/// The picture formats Excel takes from us.
+/// The picture formats the writer takes: PNG, JPEG and GIF. The format is worked out from the file's
+/// own header when you make an [`Image`]; no method gives it back yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageFormat {
     /// PNG.
@@ -37,6 +39,25 @@ impl ImageFormat {
 /// A picture to put on a sheet with [`super::Worksheet::insert_image`]. The pixel size and, where
 /// the file says, the resolution are read from the file header, so the picture comes out the size
 /// Excel would give it if you inserted it by hand.
+///
+/// Only the header is read, never the pixels, and the file's bytes are stored in the workbook as they
+/// are. The same bytes used twice are stored once.
+///
+/// ```
+/// use excel::write::{Image, Workbook};
+/// # let bytes = [b"GIF89a".as_slice(), &[200, 0, 100, 0]].concat(); // a made-up GIF header
+///
+/// let logo = Image::from_bytes(bytes)? // or Image::from_path("logo.png")?
+///     .size(100, 50) // displayed size in pixels
+///     .offset(4, 4)
+///     .alt_text("Company logo");
+/// assert_eq!((logo.pixel_width(), logo.pixel_height()), (200, 100));
+///
+/// let mut book = Workbook::new();
+/// let id = book.add_sheet("Pictures")?;
+/// book.sheet(id).insert_image(1, 1, logo);
+/// # Ok::<(), excel::Error>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct Image {
     pub(crate) data: Vec<u8>,
@@ -54,6 +75,11 @@ pub struct Image {
 
 impl Image {
     /// A picture from PNG, JPEG or GIF bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if the bytes are not a readable PNG, JPEG or GIF (a cut-off header, a JPEG with
+    /// no size before its pixels) or the picture has no pixels.
     pub fn from_bytes(data: impl Into<Vec<u8>>) -> Result<Self> {
         let data: Vec<u8> = data.into();
         let (format, width, height, dpi_x, dpi_y) = read_header(&data)?;
@@ -76,11 +102,16 @@ impl Image {
     }
 
     /// A picture from a PNG, JPEG or GIF file.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] if the file cannot be read, and those of [`from_bytes`](Image::from_bytes).
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self> {
         Self::from_bytes(std::fs::read(path)?)
     }
 
-    /// Stretches the picture: `1.0` is its natural size, `0.5` half of it.
+    /// Stretches the picture: `1.0` is its natural size, `0.5` half of it. The displayed size is never
+    /// less than a pixel.
     pub fn scale(mut self, x: f64, y: f64) -> Self {
         self.scale_x = x;
         self.scale_y = y;
@@ -95,7 +126,7 @@ impl Image {
         self
     }
 
-    /// Moves the picture right and down from the top left of its cell, in pixels.
+    /// Moves the picture right and down from the top left corner of its cell, in pixels.
     pub fn offset(mut self, x: u32, y: u32) -> Self {
         self.x_offset = x;
         self.y_offset = y;

@@ -40,8 +40,27 @@ pub(crate) struct RawCell {
 
 /// One row: its cells in column order. Borrowed from the [`Rows`] reader, so read what you need
 /// before asking for the next row.
+///
+/// ```
+/// # let bytes = {
+/// #     let mut w = excel::write::Workbook::new();
+/// #     let id = w.add_sheet("Data")?;
+/// #     w.sheet(id).write(0, 0, "Pen", None)?.write(0, 2, 12.5, None)?;
+/// #     w.to_bytes()?
+/// # };
+/// let book = excel::Workbook::from_bytes(bytes)?;
+/// let mut rows = book.rows("Data")?;
+/// let row = rows.next_row()?.expect("one row");
+/// assert_eq!(row.index, 0);
+/// assert_eq!(row.get(0), excel::Value::Text("Pen"));
+/// assert_eq!(row.get(1), excel::Value::Empty); // the file has no cell here
+/// assert!(row.cell(1).is_none());
+/// assert_eq!(row.cells().count(), 2);
+/// # Ok::<(), excel::Error>(())
+/// ```
 pub struct Row<'r> {
-    /// The zero-based row number.
+    /// The zero-based row number: `0` is row 1 as Excel shows it. Rows with no cells are skipped, so
+    /// the numbers can jump.
     pub index: u32,
     cells: &'r [RawCell],
     text: &'r str,
@@ -49,16 +68,19 @@ pub struct Row<'r> {
     workbook: &'r Workbook,
 }
 
-/// A cell in a [`Row`].
+/// A cell in a [`Row`], from [`Row::cells`] or [`Row::cell`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Cell<'r> {
     /// The zero-based column.
     pub col: u16,
     /// What the cell shows (for a formula, its last calculated result).
     pub value: Value<'r>,
-    /// The cell's style number (`s` in the file); 0 is the default.
+    /// The cell's style number (`s` in the file); 0 is the default. [`Workbook::number_format`] turns it
+    /// into a number format code.
     pub style: u32,
-    /// The formula as stored (no `=`), when the reader was asked for formulas.
+    /// The formula as stored (no `=`), when the reader was asked for formulas
+    /// ([`Rows::with_formulas`]) and the cell has one. Undo the stored spelling with
+    /// [`formula::to_display`](crate::formula::to_display).
     pub formula: Option<&'r str>,
 }
 
@@ -72,12 +94,13 @@ impl<'r> Row<'r> {
         }
     }
 
-    /// The cells the file lists (formatted empty cells included), in column order.
+    /// The cells the file lists (formatted empty cells included), in column order. A cell holding
+    /// nothing but a format has `Value::Empty`.
     pub fn cells(&self) -> impl Iterator<Item = Cell<'r>> + '_ {
         self.cells.iter().map(move |c| self.cell_at(c))
     }
 
-    /// The value in a column, or `Value::Empty`.
+    /// The value in a zero-based column, or `Value::Empty` where the file has no cell.
     pub fn get(&self, col: u16) -> Value<'r> {
         match self.cells.binary_search_by_key(&col, |c| c.col) {
             Ok(i) => self.workbook.value_of(self.cells[i].slot, self.text),
@@ -85,13 +108,14 @@ impl<'r> Row<'r> {
         }
     }
 
-    /// The whole cell in a column, if the file has one there.
+    /// The whole cell (value, style and formula) in a zero-based column, if the file has one there.
     pub fn cell(&self, col: u16) -> Option<Cell<'r>> {
         let i = self.cells.binary_search_by_key(&col, |c| c.col).ok()?;
         Some(self.cell_at(&self.cells[i]))
     }
 
-    /// True when the row has no cells.
+    /// True when the row has no cells. (A row that holds only formatted empty cells is not empty:
+    /// it has cells, with `Value::Empty` in them.)
     pub fn is_empty(&self) -> bool {
         self.cells.is_empty()
     }
@@ -380,7 +404,31 @@ enum Phase {
     Done,
 }
 
-/// Reads a sheet one row at a time. Made by [`Workbook::rows`].
+/// Reads a sheet one row at a time, using little memory whatever the sheet's size. Made by
+/// [`Workbook::rows`].
+///
+/// This is a "lending" reader, so it is not an `Iterator`: each [`Row`] borrows from it. Loop with
+/// `while let`:
+///
+/// ```
+/// # let bytes = {
+/// #     let mut w = excel::write::Workbook::new();
+/// #     let id = w.add_sheet("Data")?;
+/// #     w.sheet(id).write(0, 0, 1.0, None)?.write(1, 0, 2.0, None)?;
+/// #     w.sheet(id).formula(2, 0, "=A1+A2", None, 3.0)?;
+/// #     w.to_bytes()?
+/// # };
+/// let book = excel::Workbook::from_bytes(bytes)?;
+/// let mut rows = book.rows("Data")?.with_formulas(true);
+/// while let Some(row) = rows.next_row()? {
+///     for cell in row.cells() {
+///         if let Some(f) = cell.formula {
+///             println!("row {}: ={f}", row.index + 1);
+///         }
+///     }
+/// }
+/// # Ok::<(), excel::Error>(())
+/// ```
 pub struct Rows<'wb> {
     workbook: &'wb Workbook,
     part: String,
@@ -443,7 +491,8 @@ impl<'wb> Rows<'wb> {
     }
 
     /// Also read each cell's formula (off by default: values are faster on their own). Shared
-    /// formulas come back spelled out for each cell, the way Excel shows them.
+    /// formulas come back spelled out for each cell, with their references moved to that cell. Formulas
+    /// are as the file stores them; see [`formula::to_display`](crate::formula::to_display).
     pub fn with_formulas(mut self, yes: bool) -> Self {
         self.parser.want_formulas = yes;
         self
@@ -525,7 +574,14 @@ impl<'wb> Rows<'wb> {
         Ok(matches!(self.phase, Phase::Rows))
     }
 
-    /// The next row that has cells or attributes, or `None` at the end of the sheet.
+    /// The next row that has cells or attributes, or `None` at the end of the sheet. Rows with
+    /// nothing in them are skipped, so check [`Row::index`] for the row number.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Xml`](crate::Error::Xml) if a row cannot be read, and
+    /// [`Error::Zip`](crate::Error::Zip) if the sheet's compressed data is damaged. After an error,
+    /// stop reading.
     pub fn next_row(&mut self) -> Result<Option<Row<'_>>> {
         if let Some((sheet, next)) = self.xls.as_mut() {
             let workbook = self.workbook;

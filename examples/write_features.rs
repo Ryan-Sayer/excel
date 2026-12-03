@@ -1,5 +1,7 @@
-//! Writes a workbook that uses links, notes, a filter and rich text. Made-up data only.
-//! usage: write_features [out.xlsx]
+//! Writes a workbook that uses hyperlinks, notes, a filter on a plain range and rich text, with
+//! made-up data, for opening in Excel to check it opens without a repair.
+//!
+//! usage: cargo run --example write_features [out.xlsx]   (default: write_features.xlsx)
 use excel::Area;
 use excel::write::{Color, Format, Hyperlink, Note, Table, TableColumn, Workbook};
 

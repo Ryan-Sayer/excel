@@ -1,4 +1,5 @@
-//! Changing an existing workbook in place.
+//! Changing an existing workbook in place: [`Editor`] appends rows to tables and sets cells, and
+//! keeps everything else in the file as it was. See the [guide chapter on editing](crate::guide::editing).
 //!
 //! Only the parts that change are rewritten, and within a sheet only the rows that change: every
 //! other byte (styles, pivot caches, macros, images, extensions this crate knows nothing about) is
@@ -19,20 +20,39 @@ use crate::read::{Table, format_number, parse_table};
 use crate::xml::{Event, Reader, local};
 use crate::zip::{Archive, Item, NewPart, write_package};
 
-/// A value to put in a cell when editing.
+/// A value to put in a cell when editing, for [`Editor::set_cell`] and [`TableAppend::set`].
+///
+/// Most things convert into it: `f64`, `i64`, `&str`, `String`, `bool` and `Option<T>` (`None` is
+/// [`Blank`](NewValue::Blank)). Build the others by name.
+///
+/// ```
+/// use excel::NewValue;
+///
+/// let text: NewValue = "hello".into();
+/// assert_eq!(text, NewValue::Text("hello".into()));
+/// assert_eq!(NewValue::from(2.5), NewValue::Number(2.5));
+/// assert_eq!(NewValue::from(None::<f64>), NewValue::Blank);
+/// let when = NewValue::Date(excel::date::serial(2026, 12, 1));
+/// let total = NewValue::Formula("=SUM(A1:A9)".into());
+/// # let _ = (when, total);
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub enum NewValue {
     /// A number.
     Number(f64),
     /// Text.
     Text(String),
-    /// A date as an Excel serial number ([`crate::date::serial`]).
+    /// A date as an Excel serial number ([`crate::date::serial`]). It is stored as a number, and the
+    /// cell's existing format decides how it looks, so write it into a cell that has a date format (a
+    /// table column that does, for an append).
     Date(f64),
     /// TRUE or FALSE.
     Bool(bool),
-    /// A formula as typed in Excel (`=SUM(A1:A3)`); the cell shows its result once Excel recalculates.
+    /// A formula as typed in Excel (`=SUM(A1:A3)`, `=XLOOKUP([@Code],...)`); it is translated for the
+    /// file as the writer does it. It has no stored result, so the cell shows its value once Excel
+    /// recalculates; a reader that does not calculate sees it empty.
     Formula(String),
-    /// Nothing (the cell keeps its format).
+    /// Nothing: the cell is emptied but keeps its format.
     Blank,
 }
 
@@ -67,20 +87,32 @@ impl<T: Into<NewValue>> From<Option<T>> for NewValue {
     }
 }
 
-/// One new table row: values by column heading. Columns left out take the column's formula when
-/// it has one, and are left empty otherwise.
+/// One new table row: values by column heading, for [`Editor::append`]. Columns left out take the
+/// column's formula when it has one, and are left empty otherwise.
+///
+/// ```
+/// use excel::{NewValue, TableAppend};
+///
+/// let row = TableAppend::new()
+///     .set("Date", NewValue::Date(excel::date::serial(2026, 12, 1)))
+///     .set("Client", "Example Traders")
+///     .set("Amount", 120.0);
+/// # let _ = row;
+/// ```
 #[derive(Debug, Clone, Default)]
 pub struct TableAppend {
     values: Vec<(String, NewValue)>,
 }
 
 impl TableAppend {
-    /// An empty row.
+    /// An empty row. Add values with [`set`](TableAppend::set).
     pub fn new() -> Self {
         TableAppend::default()
     }
 
-    /// Sets a column's value.
+    /// Sets a column's value. `column` is the heading, matched ignoring case when the row is appended
+    /// (a heading the table does not have is [`Error::NoSuchColumn`]). Setting a column twice keeps
+    /// the last value.
     pub fn set(mut self, column: &str, value: impl Into<NewValue>) -> Self {
         self.values.push((column.to_string(), value.into()));
         self
@@ -107,7 +139,39 @@ struct CellEdit {
     stored: Option<String>,
 }
 
-/// A workbook opened for editing.
+/// A workbook opened for editing: add rows to tables and set cells, then save.
+///
+/// The editor rewrites only what changes: the table's definition and the rows it adds to, or the one
+/// row a [`set_cell`](Editor::set_cell) touches. Every other part of the file (styles, pivot tables,
+/// macros, images, charts, extensions it knows nothing about) is copied across without being read, so
+/// nothing Excel put there is lost. It refuses, with an error, rather than write over cells it was not
+/// asked to change. [`save`](Editor::save) is atomic: it writes a temporary file and swaps it in.
+///
+/// Edits are collected, then applied by [`to_bytes`](Editor::to_bytes) or [`save`](Editor::save).
+/// Any edit makes the workbook recalculate when Excel opens it, since new formulas have no stored
+/// result yet. It works on `.xlsx` and `.xlsm` files, not `.xls`.
+///
+/// ```
+/// use excel::{Area, Editor, TableAppend, Workbook};
+/// # use excel::write::{Table, TableColumn, Workbook as Writer};
+/// # let bytes = {
+/// #     let mut w = Writer::new();
+/// #     let id = w.add_sheet("Ledger")?;
+/// #     let s = w.sheet(id);
+/// #     s.add_table(Table::new("Ledger", Area::new(0, 0, 1, 1), vec![TableColumn::new("Client"), TableColumn::new("Amount")]))?;
+/// #     s.write(1, 0, "Example Traders", None)?.write(1, 1, 200.0, None)?;
+/// #     w.to_bytes()?
+/// # };
+///
+/// let mut editor = Editor::from_bytes(bytes)?; // or Editor::open("ledger.xlsx")?
+/// editor.append("Ledger", TableAppend::new().set("Client", "Another Client").set("Amount", 120.0))?;
+/// editor.set_cell("Ledger", 0, 3, "Checked")?;
+/// let edited = editor.to_bytes()?; // or editor.save("ledger.xlsx")?
+///
+/// let book = Workbook::from_bytes(edited)?;
+/// assert_eq!(book.table("Ledger")?.area, Area::new(0, 0, 2, 1));
+/// # Ok::<(), excel::Error>(())
+/// ```
 pub struct Editor {
     archive: Archive,
     wb: WorkbookPart,
@@ -116,12 +180,30 @@ pub struct Editor {
 }
 
 impl Editor {
-    /// Opens a workbook for editing. Nothing changes on disk until [`Editor::save`].
+    /// Opens a workbook file for editing. Nothing changes on disk until [`Editor::save`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] if the file cannot be read; otherwise those of [`from_bytes`](Editor::from_bytes).
+    ///
+    /// ```no_run
+    /// let mut editor = excel::Editor::open("ledger.xlsx")?;
+    /// editor.set_cell("Ledger", 0, 0, "Updated")?;
+    /// editor.save("ledger.xlsx")?;
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::from_bytes(std::fs::read(path)?)
     }
 
     /// Edits a workbook held in memory.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Unsupported`] for an `.xls` file (Excel 97–2003): it can be read but not edited.
+    /// - [`Error::Encrypted`] for a password-protected workbook.
+    /// - [`Error::Zip`], [`Error::MissingPart`] or [`Error::Xml`] for something that is not a workbook,
+    ///   or is damaged.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
         if crate::xls::is_compound(&bytes) && !crate::xls::is_encrypted_package(&bytes) {
             return Err(Error::Unsupported("an Excel 97–2003 workbook (.xls) can be read but not edited; save it as .xlsx".into()));
@@ -131,7 +213,12 @@ impl Editor {
         Ok(Editor { archive, wb, appends: Vec::new(), cells: Vec::new() })
     }
 
-    /// The tables in the workbook, as they are before any edit.
+    /// The tables in the workbook, as they are before any edit (a table you have appended to still
+    /// shows its old area).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Xml`] or [`Error::MissingPart`] if a table's definition is damaged.
     pub fn tables(&self) -> Result<Vec<Table>> {
         let mut out = Vec::new();
         for sheet in &self.wb.sheets {
@@ -143,6 +230,34 @@ impl Editor {
     }
 
     /// Adds a row to the bottom of a table. Rows are added in the order given.
+    ///
+    /// The new cells take the column's number format and other style from the rows above. A column left
+    /// out of `row` gets the column's calculated formula (with its references moved to the new row),
+    /// or stays empty. The table grows to take in the row, and conditional formats and data validations
+    /// that covered the whole table grow with it. See the
+    /// [guide](crate::guide::editing#appending-to-a-table).
+    ///
+    /// The checks that can be made now are made now; the rest happen in
+    /// [`to_bytes`](Editor::to_bytes) and [`save`](Editor::save).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NoSuchTable`] and [`Error::NoSuchColumn`] for names the workbook does not have.
+    /// - [`Error::Invalid`] for a number that is not finite, text over 32,767 characters, or a table
+    ///   that already reaches the last row of the sheet.
+    /// - [`Error::Unsupported`] if the table has a totals row; at save time, also if there are cells
+    ///   below the table where the new rows would go.
+    ///
+    /// ```
+    /// # use excel::{Area, Editor, TableAppend, write::{Table, TableColumn, Workbook as W}};
+    /// # let mut w = W::new();
+    /// # let id = w.add_sheet("S")?;
+    /// # w.sheet(id).add_table(Table::new("Stock", Area::new(0, 0, 1, 1), vec![TableColumn::new("Code"), TableColumn::new("Qty")]))?;
+    /// # let mut editor = Editor::from_bytes(w.to_bytes()?)?;
+    /// editor.append("stock", TableAppend::new().set("Code", "A1").set("Qty", 5.0))?; // names ignore case
+    /// assert!(editor.append("Stock", TableAppend::new().set("Colour", "red")).is_err()); // no such column
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn append(&mut self, table: &str, row: TableAppend) -> Result<&mut Self> {
         let t =
             self.tables()?.into_iter().find(|t| t.name.eq_ignore_ascii_case(table)).ok_or_else(|| Error::NoSuchTable(table.to_string()))?;
@@ -163,7 +278,31 @@ impl Editor {
     }
 
     /// Sets one cell (zero-based row and column). The cell keeps its style; an empty cell takes the
-    /// style of its row or column, as typing in Excel does.
+    /// style of its row or column, as typing in Excel does. `sheet` must match a sheet name exactly.
+    ///
+    /// Text is stored in the cell itself. A formula is translated for the file, with `[@Column]` read
+    /// against the table the cell is in, if any, and has no stored result. `set_cell` runs after table
+    /// appends, so it wins if both touch a cell. Setting a cell twice keeps the last value.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NoSuchSheet`] if the name does not match a sheet.
+    /// - [`Error::Invalid`] for a cell past Excel's last, a number that is not finite, or text over
+    ///   32,767 characters.
+    /// - [`Error::Unsupported`], when saving, if the cell holds the formula other cells share (a shared
+    ///   formula's master), or a dynamic-array formula goes into a workbook without the needed
+    ///   metadata.
+    ///
+    /// ```
+    /// # use excel::{Editor, NewValue, write::Workbook as W};
+    /// # let mut w = W::new();
+    /// # w.add_sheet("Data")?;
+    /// # let mut editor = Editor::from_bytes(w.to_bytes()?)?;
+    /// editor.set_cell("Data", 0, 0, "Total")?;
+    /// editor.set_cell("Data", 0, 1, NewValue::Formula("=SUM(B2:B9)".into()))?;
+    /// assert!(editor.set_cell("Nope", 0, 0, 1.0).is_err());
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn set_cell(&mut self, sheet: &str, row: u32, col: u16, value: impl Into<NewValue>) -> Result<&mut Self> {
         if !self.wb.sheets.iter().any(|s| s.name == sheet) {
             return Err(Error::NoSuchSheet(sheet.to_string()));
@@ -179,6 +318,24 @@ impl Editor {
 
     /// Writes the edited workbook to `path` (which may be the file it came from: it is written to a
     /// temporary file beside it first and then swapped in, so a failure never leaves half a file).
+    ///
+    /// The temporary file is named `.<name>.excel-<process id>.tmp` and is removed if the swap fails.
+    /// If a person has the workbook open in Excel, Excel will not let you replace it: check
+    /// [`is_open_in_excel`](crate::is_open_in_excel) first. This does not change the editor, so you may
+    /// save more than once.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`to_bytes`](Editor::to_bytes), and [`Error::Io`] if the temporary file cannot be
+    /// written or swapped in.
+    ///
+    /// ```no_run
+    /// # let editor = excel::Editor::open("ledger.xlsx")?;
+    /// if !excel::is_open_in_excel("ledger.xlsx") {
+    ///     editor.save("ledger.xlsx")?;
+    /// }
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
         let bytes = self.to_bytes()?;
@@ -193,7 +350,18 @@ impl Editor {
         Ok(())
     }
 
-    /// The edited workbook as bytes.
+    /// The edited workbook as bytes. Nothing is written anywhere; the editor is unchanged and may be
+    /// asked again.
+    ///
+    /// This is where the edits are applied, so it is where most refusals show up, before anything is
+    /// produced: see [`append`](Editor::append) and [`set_cell`](Editor::set_cell). Parts that were
+    /// not touched are copied across still compressed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] for the refusals described on `append` and `set_cell` (cells in the way,
+    /// the master of a shared formula, missing dynamic-array metadata, a package over 4 GB or with
+    /// over 65,535 parts), and [`Error::Xml`] or [`Error::Zip`] for a damaged part.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let mut replaced: HashMap<String, Vec<u8>> = HashMap::new();
         let mut sheet_xml: HashMap<String, Vec<u8>> = HashMap::new();
