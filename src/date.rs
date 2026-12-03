@@ -76,6 +76,8 @@ impl DateTime {
 /// assert_eq!((d.year, d.month, d.day, d.hour), (2026, 11, 1, 12));
 /// ```
 pub fn from_serial(serial: f64, date1904: bool) -> DateTime {
+    // Far outside any date a file holds (and NaN or infinity): clamp so the calendar maths can't overflow.
+    let serial = if serial.is_nan() { 0.0 } else { serial.clamp(-1.0e9, 1.0e9) };
     let whole = serial.floor();
     let mut days = whole as i64;
     if date1904 {

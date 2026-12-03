@@ -202,11 +202,11 @@ impl Workbook {
         let archive = Archive::new(bytes)?;
         let wb = read_workbook(&archive)?;
         let strings = match wb.rels.iter().find(|r| r.is("sharedStrings")) {
-            Some(rel) if archive.contains(&rel.target) => SharedStrings::parse(&archive.read(&rel.target)?)?,
+            Some(rel) if archive.contains(&rel.target) => SharedStrings::parse(&archive.read_xml(&rel.target)?)?,
             _ => SharedStrings::default(),
         };
         let styles = match wb.rels.iter().find(|r| r.is("styles")) {
-            Some(rel) if archive.contains(&rel.target) => Styles::parse(&archive.read(&rel.target)?)?,
+            Some(rel) if archive.contains(&rel.target) => Styles::parse(&archive.read_xml(&rel.target)?)?,
             _ => Styles::default(),
         };
         Ok(Workbook { archive, sheets: wb.sheets, names: wb.names, date1904: wb.date1904, strings, styles, xls: None })
@@ -234,7 +234,7 @@ impl Workbook {
 
     /// The number format code of a cell style.
     pub fn number_format(&self, style: u32) -> &str {
-        self.styles.formats.get(style as usize).map_or("General", String::as_str)
+        self.styles.formats.get(style as usize).map_or("General", |f| &**f)
     }
 
     fn sheet_info(&self, name: &str) -> Result<&SheetInfo> {

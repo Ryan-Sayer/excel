@@ -35,6 +35,10 @@ pub(crate) fn rels_path(part: &str) -> String {
 
 /// Resolves a relationship target against the folder of the part it belongs to.
 pub(crate) fn resolve(source_part: &str, target: &str) -> String {
+    if target.contains('\\') {
+        // Some writers use Windows separators in targets, as they do in part names.
+        return resolve(source_part, &target.replace('\\', "/"));
+    }
     if let Some(abs) = target.strip_prefix('/') {
         return abs.to_string();
     }
@@ -60,7 +64,7 @@ pub(crate) fn read_rels(archive: &Archive, part: &str) -> Result<Vec<Rel>> {
     if !archive.contains(&path) {
         return Ok(Vec::new());
     }
-    let bytes = archive.read(&path)?;
+    let bytes = archive.read_xml(&path)?;
     let mut r = Reader::new(&bytes);
     let mut rels = Vec::new();
     loop {
@@ -179,7 +183,7 @@ pub(crate) fn read_workbook(archive: &Archive) -> Result<WorkbookPart> {
         .map(|r| r.target.clone())
         .unwrap_or_else(|| "xl/workbook.xml".to_string());
     let rels = read_rels(archive, &part)?;
-    let bytes = archive.read(&part)?;
+    let bytes = archive.read_xml(&part)?;
     let mut r = Reader::new(&bytes);
     let mut sheets = Vec::new();
     let mut names = Vec::new();
@@ -187,7 +191,10 @@ pub(crate) fn read_workbook(archive: &Archive) -> Result<WorkbookPart> {
     loop {
         match r.next() {
             Event::Start(t) | Event::Empty(t) if t.local_name() == b"workbookPr" => {
-                date1904 = t.attr(b"date1904").is_some_and(|v| v == b"1" || v == b"true");
+                // Only the real element says: extensions such as `x15:workbookPr` repeat the name without the flag.
+                if let Some(v) = t.attr(b"date1904") {
+                    date1904 = v == b"1" || v == b"true";
+                }
             }
             Event::Start(t) | Event::Empty(t) if t.local_name() == b"sheet" => {
                 let name = t.attr_str(b"name").unwrap_or_default().into_owned();

@@ -355,6 +355,8 @@ fn read_sheet(stream: &[u8], start: usize, styles: &Styles, text: &mut String, m
                     break;
                 }
             }
+            // Cell records inside a nested sub-stream (the cached values of an embedded chart) are not cells.
+            NUMBER | RK | MULRK | LABELSST | LABEL | RSTRING | BOOLERR | FORMULA | STRING if depth > 1 => {}
             NUMBER => {
                 let style = u16_of(b, 4)?;
                 push(&mut found, u16_of(b, 0)?, u16_of(b, 2)?, style, number(f64_of(b, 6)?, u32::from(style)));
