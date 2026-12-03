@@ -381,10 +381,10 @@ pub struct Translated {
 /// `Table[[#This Row],[Column]]`.
 ///
 /// ```
-/// let t = xlcraft::formula::to_file("=XLOOKUP([@Broker],Splits[Broker],Splits[Rate])", Some("Data"));
+/// let t = excel::formula::to_file("=XLOOKUP([@Broker],Splits[Broker],Splits[Rate])", Some("Data"));
 /// assert_eq!(t.text, "_xlfn.XLOOKUP(Data[[#This Row],[Broker]],Splits[Broker],Splits[Rate])");
 /// assert!(t.dynamic);
-/// assert_eq!(xlcraft::formula::to_file("=SUM(A6#)", None).text, "SUM(_xlfn.ANCHORARRAY(A6))");
+/// assert_eq!(excel::formula::to_file("=SUM(A6#)", None).text, "SUM(_xlfn.ANCHORARRAY(A6))");
 /// ```
 pub fn to_file(formula: &str, table: Option<&str>) -> Translated {
     let formula = formula.trim_start();
@@ -508,7 +508,7 @@ pub fn to_file(formula: &str, table: Option<&str>) -> Translated {
 /// Undoes [`to_file`]'s prefixes, for showing a stored formula the way Excel shows it.
 ///
 /// ```
-/// assert_eq!(xlcraft::formula::to_display("_xlfn.SUM(_xlfn.ANCHORARRAY(A6))"), "=SUM(A6#)");
+/// assert_eq!(excel::formula::to_display("_xlfn.SUM(_xlfn.ANCHORARRAY(A6))"), "=SUM(A6#)");
 /// ```
 pub fn to_display(stored: &str) -> String {
     let mut text = stored.to_string();
@@ -620,7 +620,7 @@ fn reference_positions(tokens: &[Token]) -> Vec<usize> {
 /// `#REF!`.
 ///
 /// ```
-/// assert_eq!(xlcraft::formula::shift("C2-$B2+SUM(D$1:D2)", 3, 1), "D5-$B5+SUM(E$1:E5)");
+/// assert_eq!(excel::formula::shift("C2-$B2+SUM(D$1:D2)", 3, 1), "D5-$B5+SUM(E$1:E5)");
 /// ```
 pub fn shift(formula: &str, rows: i64, cols: i64) -> String {
     if rows == 0 && cols == 0 {

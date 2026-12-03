@@ -1,80 +1,99 @@
-# xlcraft
+# excel
 
-Fast, pure-Rust Excel workbooks: read `.xlsx`, write new ones, and edit existing ones in place without
-losing anything Excel put there.
+Read, write and edit Excel workbooks in Rust. Fast, pure Rust, no Office needed.
 
-- **Read**: values, dates, formulas (shared formulas spelled out per cell), tables and defined names.
-  `Workbook::rows` streams a sheet in constant memory; `Workbook::range` reads a whole sheet into a
-  grid, parsing it on every core.
-- **Write**: styles, tables with calculated columns, dynamic-array formulas, conditional formats,
-  data validation, frozen panes, widths. Big sheets are built and compressed on every core.
-- **Edit**: `Editor` appends rows to a table or sets cells, and rewrites only the rows that change.
-  Every other part of the file (styles, pivot caches, macros, extensions) is copied byte for byte,
-  still compressed.
-
-Formulas go in the way Excel shows them. The file format wants `_xlfn.XLOOKUP`,
-`Table[[#This Row],[Col]]`, `_xlfn.ANCHORARRAY(A6)`, `_xleta.SUM` and `_xlpm.x`; xlcraft writes those
-for you, and `formula::to_display` turns them back.
+I built this because I had a 10 MB workbook that a Python script was rebuilding with XlsxWriter, and
+it took 36 seconds every time. In Rust there's calamine for reading and rust_xlsxwriter for writing,
+but nothing could open a workbook someone actually uses, add a few rows, and save it without
+breaking something. So this does all three in one crate: read, write, and edit in place.
 
 ```rust
-use xlcraft::write::{Format, Table, TableColumn, Workbook};
-use xlcraft::{Area, Editor, TableAppend};
+use excel::write::{Format, Table, TableColumn, Workbook};
+use excel::{Area, Editor, TableAppend};
 
-// Write
+// Write a new workbook
 let mut book = Workbook::new();
 let money = book.add_format(Format::new().num_format("#,##0.00"));
 let data = book.add_sheet("Data")?;
 let sheet = book.sheet(data);
-sheet.add_table(Table::new("Ledger", Area::new(0, 0, 1, 2), vec![
-    TableColumn::new("Client"),
+sheet.add_table(Table::new("Sales", Area::new(0, 0, 1, 2), vec![
+    TableColumn::new("Customer"),
     TableColumn::new("Amount").format(money),
     TableColumn::new("VAT").formula("=[@Amount]*0.15").format(money),
 ]))?;
 sheet.write(1, 0, "Example", None)?.write(1, 1, 710.49, Some(money))?;
-sheet.formula(3, 1, "=SUM(Ledger[Amount])", Some(money), 710.49)?;
-book.save("ledger.xlsx")?;
+sheet.formula(3, 1, "=SUM(Sales[Amount])", Some(money), 710.49)?;
+book.save("sales.xlsx")?;
 
-// Read
-let book = xlcraft::Workbook::open("ledger.xlsx")?;
+// Read it back
+let book = excel::Workbook::open("sales.xlsx")?;
 let range = book.range("Data")?;
 assert_eq!(range.get(1, 1).as_f64(), Some(710.49));
 
-// Edit: the new row takes the column formats and the VAT formula from the rows above.
-let mut editor = Editor::open("ledger.xlsx")?;
-editor.append("Ledger", TableAppend::new().set("Client", "Another").set("Amount", 120.0))?;
-editor.save("ledger.xlsx")?; // written beside it, then swapped in
-# Ok::<(), xlcraft::Error>(())
+// Add a row to the table. It picks up the column formats and the VAT formula from the rows above.
+let mut editor = Editor::open("sales.xlsx")?;
+editor.append("Sales", TableAppend::new().set("Customer", "Another").set("Amount", 120.0))?;
+editor.save("sales.xlsx")?;
+# Ok::<(), excel::Error>(())
 ```
 
 ## Speed
 
-On a 10 MB workbook with 1.4 million cells (one 134 MB sheet of XML), on a 20-thread laptop:
+Tested on a real 10 MB workbook with 1.4 million cells (one sheet alone is 134 MB of XML), on a
+20-thread laptop:
 
-| | xlcraft | other |
+| | excel | the alternative |
 | --- | --- | --- |
-| Read every sheet into grids | 115 ms | calamine 0.38: 580 ms |
-| Build and save the workbook from scratch | 1.4 s | Python XlsxWriter: 36 s |
-| Append rows to a table and save | 0.37 s | — |
+| Read every sheet | 115 ms | calamine: 580 ms |
+| Build and save the whole workbook | 1.4 s | Python XlsxWriter: 36 s |
+| Add rows to a table and save | 0.37 s | nothing else does this |
 
-Every cell read matched calamine.
+Every cell it read matched calamine exactly.
 
-Excel 97–2003 `.xls` (BIFF8) workbooks open with the same `Workbook::open` and read through the same
-`rows()` and `range()`: values, dates and sheet names (not formulas or tables; they cannot be edited).
-Checked against calamine on 271 real workbooks, 937,569 cells: every value, sheet name and sheet area
-identical.
+## What it does
 
-## Rules it follows
+- **Read** `.xlsx` and `.xlsm`: values, dates, formulas (shared formulas spelled out per cell), tables
+  and named ranges. `Workbook::rows` streams a sheet without loading it all into memory, and
+  `Workbook::range` loads a whole sheet into a grid using every core.
+- **Read old `.xls` files** (Excel 97 to 2003) through the same `open`, `rows` and `range`. You get
+  values, dates and sheet names. Checked against calamine on 271 real workbooks (937,569 cells), and
+  every value matched.
+- **Write** new workbooks: formats, tables with calculated columns, dynamic-array formulas,
+  conditional formatting, data validation, frozen panes and column widths. Big sheets are built and
+  compressed on every core.
+- **Edit** existing workbooks: `Editor` adds rows to a table or sets cells, and only rewrites the rows
+  that changed. Everything else in the file (styles, pivot tables, macros, whatever Excel put there)
+  is copied over byte for byte, so nothing gets lost.
+- **Formulas the way you type them.** Excel's file format secretly wants `_xlfn.XLOOKUP`,
+  `Table[[#This Row],[Col]]`, `_xlfn.ANCHORARRAY(A6)` and friends. You write `=XLOOKUP(...)` and
+  `[@Col]` like normal and it sorts that out, and `formula::to_display` turns them back when reading.
+- `excel::is_open_in_excel(path)` tells you if someone has the file open, so you don't write over it
+  while they're working in it.
 
-- Excel refuses shared formulas that contain table references, so those are always written per cell.
-- XML reads a literal CR LF as LF; only `&#13;` or `_x000D_` keeps a carriage return.
-- An edit never writes over cells it was not asked to change: an append that would land on existing
-  cells below a table is refused.
-- Edited workbooks ask Excel to recalculate on opening (new formula cells have no cached result yet), and
-  the calculation chain is dropped for Excel to rebuild.
+## Things it's careful about
 
-Not yet: Excel 95 `.xls` (BIFF5) and `.xlsb`, password-protected workbooks (decrypt first), charts and images in
-new workbooks, totals rows when appending.
+- Excel won't open a file (and sometimes crashes) if a shared formula contains a table reference, so
+  those are always written cell by cell.
+- An edit never writes over cells you didn't ask it to change. If adding a row would land on data
+  sitting below the table, it refuses instead.
+- Saving writes to a new file next to the old one and then swaps it in, so a crash halfway doesn't
+  leave you with half a workbook.
+- Edited workbooks tell Excel to recalculate when they open, because new formula cells don't have a
+  cached result yet.
 
-## License
+## What it doesn't do (yet)
 
-MIT OR Apache-2.0.
+- `.xlsb` files and Excel 95 `.xls` files
+- Password-protected workbooks (decrypt them first)
+- Charts and images in new workbooks
+- Totals rows when adding to a table
+- Formulas and tables from `.xls` files, and editing `.xls`
+
+## About the name
+
+Yes, it's just called `excel`. It made the most sense. Excel is Microsoft's trademark, and this crate
+has nothing to do with Microsoft. It just reads and writes their files.
+
+## Licence
+
+MIT or Apache-2.0, whichever you prefer.

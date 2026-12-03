@@ -164,7 +164,7 @@ impl Editor {
         let bytes = self.to_bytes()?;
         let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("workbook.xlsx");
-        let temp = dir.join(format!(".{name}.xlcraft-{}.tmp", std::process::id()));
+        let temp = dir.join(format!(".{name}.excel-{}.tmp", std::process::id()));
         std::fs::write(&temp, bytes)?;
         if let Err(e) = std::fs::rename(&temp, path) {
             let _ = std::fs::remove_file(&temp);

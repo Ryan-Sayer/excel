@@ -119,6 +119,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
+name = "excel"
+version = "0.1.0"
+dependencies = [
+ "calamine",
+ "crc32fast",
+ "flate2",
+ "memchr",
+ "thiserror",
+]
+
+[[package]]
 name = "fast-float2"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -406,17 +417,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link",
-]
-
-[[package]]
-name = "xlcraft"
-version = "0.1.0"
-dependencies = [
- "calamine",
- "crc32fast",
- "flate2",
- "memchr",
- "thiserror",
 ]
 
 [[package]]

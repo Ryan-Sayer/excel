@@ -207,12 +207,12 @@ impl Workbook {
     /// Streams a sheet's rows. Uses little memory whatever the sheet's size.
     ///
     /// ```no_run
-    /// let book = xlcraft::Workbook::open("ledger.xlsx")?;
+    /// let book = excel::Workbook::open("ledger.xlsx")?;
     /// let mut rows = book.rows("Data")?;
     /// while let Some(row) = rows.next_row()? {
     ///     println!("{} {:?}", row.index, row.get(10));
     /// }
-    /// # Ok::<(), xlcraft::Error>(())
+    /// # Ok::<(), excel::Error>(())
     /// ```
     pub fn rows(&self, sheet: &str) -> Result<Rows<'_>> {
         let info = self.sheet_info(sheet)?;

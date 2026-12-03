@@ -1,7 +1,7 @@
 //! Excel 97–2003 (`.xls`) reading, against workbooks built record by record here: every kind of cell,
 //! text cut across CONTINUE records, dates, a chart sheet, and both the regular and the mini stream.
 
-use xlcraft::{Value, Workbook};
+use excel::{Value, Workbook};
 
 fn rec(kind: u16, body: &[u8]) -> Vec<u8> {
     let mut out = kind.to_le_bytes().to_vec();
@@ -234,14 +234,14 @@ fn a_password_and_older_formats_are_refused_plainly() {
     // FILEPASS straight after the BOF.
     let at = 4 + 16;
     locked.splice(at..at, rec(0x002F, &[0u8; 6]));
-    assert!(matches!(Workbook::from_bytes(compound(&locked)), Err(xlcraft::Error::Encrypted)));
+    assert!(matches!(Workbook::from_bytes(compound(&locked)), Err(excel::Error::Encrypted)));
 
     let mut biff5 = workbook_stream(false, 0);
     biff5[4..6].copy_from_slice(&0x0500u16.to_le_bytes());
     let err = Workbook::from_bytes(compound(&biff5)).err().expect("refused");
     assert!(err.to_string().contains("BIFF8"), "{err}");
 
-    let err = xlcraft::Editor::from_bytes(compound(&workbook_stream(false, 0))).err().expect("refused");
+    let err = excel::Editor::from_bytes(compound(&workbook_stream(false, 0))).err().expect("refused");
     assert!(err.to_string().contains(".xls"), "{err}");
 }
 

@@ -1,4 +1,4 @@
-//! Reads every `.xls` under the given folders with xlcraft and with calamine and compares every cell,
+//! Reads every `.xls` under the given folders with excel and with calamine and compares every cell,
 //! sheet names and the area each reader says a sheet covers. Password-protected files are counted and
 //! skipped. usage: cargo run --release --example compare_xls -- <folder> [more folders …]
 
@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use calamine::{Data, Reader, Xls, open_workbook_from_rs};
 
-fn same(a: &xlcraft::Value<'_>, b: &Data) -> bool {
-    use xlcraft::Value as V;
+fn same(a: &excel::Value<'_>, b: &Data) -> bool {
+    use excel::Value as V;
     match (a, b) {
         (V::Empty, Data::Empty) => true,
         (V::Text(x), Data::String(y)) => x == y,
@@ -52,14 +52,14 @@ fn main() {
             continue;
         }
         let t = Instant::now();
-        let book = match xlcraft::Workbook::from_bytes(bytes.clone()) {
+        let book = match excel::Workbook::from_bytes(bytes.clone()) {
             Ok(b) => b,
-            Err(xlcraft::Error::Encrypted) => {
+            Err(excel::Error::Encrypted) => {
                 locked += 1;
                 continue;
             }
             Err(e) => {
-                println!("XLCRAFT FAILED {}: {e}", path.display());
+                println!("EXCEL FAILED {}: {e}", path.display());
                 continue;
             }
         };
@@ -73,7 +73,7 @@ fn main() {
         let mut cal: Xls<_> = match open_workbook_from_rs(std::io::Cursor::new(bytes)) {
             Ok(c) => c,
             Err(e) => {
-                println!("calamine failed {}: {e} (xlcraft read it)", path.display());
+                println!("calamine failed {}: {e} (excel read it)", path.display());
                 continue;
             }
         };
@@ -123,5 +123,5 @@ fn main() {
     println!(
         "{files} workbooks compared, {identical} identical, {cells} cells; {locked} password-protected skipped, {not_ole} not binary .xls"
     );
-    println!("xlcraft {:.2} s, calamine {:.2} s", xl_time.as_secs_f64(), cal_time.as_secs_f64());
+    println!("excel {:.2} s, calamine {:.2} s", xl_time.as_secs_f64(), cal_time.as_secs_f64());
 }

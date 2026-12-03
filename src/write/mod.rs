@@ -1,14 +1,14 @@
 //! Writing new workbooks.
 //!
 //! ```no_run
-//! use xlcraft::write::{Format, Workbook};
+//! use excel::write::{Format, Workbook};
 //! let mut book = Workbook::new();
 //! let money = book.add_format(Format::new().num_format("#,##0.00"));
 //! let sheet = book.add_sheet("Data")?;
 //! book.sheet(sheet).write(0, 0, "Amount", None)?.write(1, 0, 710.49, Some(money))?;
 //! book.sheet(sheet).formula(2, 0, "=SUM(A2:A2)", Some(money), 710.49)?;
 //! book.save("out.xlsx")?;
-//! # Ok::<(), xlcraft::Error>(())
+//! # Ok::<(), excel::Error>(())
 //! ```
 
 mod format;
@@ -106,7 +106,7 @@ impl Workbook {
         self.styles.get(id)
     }
 
-    /// Defines a workbook name, such as `BrokerList` → `='Payroll - Comm Splits'!$F$2:$F$26`.
+    /// Defines a workbook name, such as `PeopleList` → `='Team'!$F$2:$F$26`.
     pub fn define_name(&mut self, name: &str, refers_to: &str) -> &mut Self {
         self.names.push((name.to_string(), crate::formula::to_file(refers_to, None).text, None));
         self

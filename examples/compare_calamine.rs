@@ -1,12 +1,12 @@
-//! Reads every sheet of a workbook with xlcraft and with calamine, compares every cell, and times
+//! Reads every sheet of a workbook with excel and with calamine, compares every cell, and times
 //! both. usage: cargo run --release --example compare_calamine -- <workbook.xlsx> [more.xlsx …]
 
 use std::time::Instant;
 
 use calamine::{Data, Reader, Xlsx, open_workbook};
 
-fn same(a: &xlcraft::Value<'_>, b: &Data) -> bool {
-    use xlcraft::Value as V;
+fn same(a: &excel::Value<'_>, b: &Data) -> bool {
+    use excel::Value as V;
     match (a, b) {
         (V::Empty, Data::Empty) => true,
         (V::Text(x), Data::String(y)) => x == y,
@@ -26,10 +26,10 @@ fn main() {
     for path in std::env::args().skip(1) {
         println!("== {path}");
         let t = Instant::now();
-        let book = xlcraft::Workbook::open(&path).expect("xlcraft opens it");
+        let book = excel::Workbook::open(&path).expect("excel opens it");
         let mut xl_ranges = Vec::new();
         for name in book.sheet_names() {
-            xl_ranges.push((name.to_string(), book.range(name).expect("xlcraft reads the sheet")));
+            xl_ranges.push((name.to_string(), book.range(name).expect("excel reads the sheet")));
         }
         let xl_time = t.elapsed();
 
@@ -54,21 +54,21 @@ fn main() {
                     if !same(&mine, value) {
                         differ += 1;
                         if shown < 5 {
-                            println!("  {name}!{}: xlcraft {mine:?}, calamine {value:?}", xlcraft::cell::cell_name(r, c));
+                            println!("  {name}!{}: excel {mine:?}, calamine {value:?}", excel::cell::cell_name(r, c));
                             shown += 1;
                         }
                     }
                 }
             }
-            // cells xlcraft found outside calamine's range
+            // cells excel found outside calamine's range
             if let (Some(a), Some((cr0, cc0)), Some((cr1, cc1))) = (xr.area(), cr.start(), cr.end())
                 && (a.first_row < cr0 || a.first_col < cc0 as u16 || a.last_row > cr1 || a.last_col > cc1 as u16)
             {
-                println!("  {name}: xlcraft area {} vs calamine {:?}..{:?}", a.name(), cr.start(), cr.end());
+                println!("  {name}: excel area {} vs calamine {:?}..{:?}", a.name(), cr.start(), cr.end());
             }
         }
         println!(
-            "  {cells} cells compared, {differ} differ; xlcraft {:.0} ms, calamine {:.0} ms",
+            "  {cells} cells compared, {differ} differ; excel {:.0} ms, calamine {:.0} ms",
             xl_time.as_secs_f64() * 1e3,
             cal_time.as_secs_f64() * 1e3
         );

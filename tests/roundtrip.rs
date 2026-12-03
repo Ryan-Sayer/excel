@@ -1,7 +1,7 @@
 //! Write a workbook, read it back, edit it, read it again. Made-up data only.
 
-use xlcraft::write::{CellValue, Color, DataValidation, Format, Rule, Table, TableColumn, Workbook as Writer};
-use xlcraft::{Area, Editor, NewValue, TableAppend, Value, Workbook};
+use excel::write::{CellValue, Color, DataValidation, Format, Rule, Table, TableColumn, Workbook as Writer};
+use excel::{Area, Editor, NewValue, TableAppend, Value, Workbook};
 
 fn sample() -> Vec<u8> {
     let mut wb = Writer::new();
@@ -33,7 +33,7 @@ fn sample() -> Vec<u8> {
         let rows = [("A", 100.0), ("B", 200.0), ("A", 50.5)];
         for (i, (code, amount)) in rows.iter().enumerate() {
             let r = i as u32 + 1;
-            s.write(r, 0, CellValue::Date(xlcraft::date::serial(2026, 11, 1)), Some(month)).unwrap();
+            s.write(r, 0, CellValue::Date(excel::date::serial(2026, 11, 1)), Some(month)).unwrap();
             s.write(r, 1, *code, None).unwrap();
             s.write(r, 2, *amount, Some(money)).unwrap();
         }
@@ -57,12 +57,12 @@ fn written_workbook_reads_back() {
     assert_eq!(book.sheet_names(), ["Data", "Rates"]);
     let range = book.range_with_formulas("Data").unwrap();
     assert_eq!(range.get(0, 4), Value::Text("Share"));
-    assert_eq!(range.get(1, 0), Value::Date(xlcraft::date::serial(2026, 11, 1)));
+    assert_eq!(range.get(1, 0), Value::Date(excel::date::serial(2026, 11, 1)));
     assert_eq!(range.get(2, 1), Value::Text("B"));
     assert_eq!(range.get(3, 2), Value::Number(50.5));
     assert_eq!(range.get(7, 2), Value::Number(350.5));
     assert_eq!(range.formula(1, 3), Some("_xlfn.XLOOKUP(Ledger[[#This Row],[Code]],Rates[Code],Rates[Rate])"));
-    assert_eq!(range.formula(8, 2).map(xlcraft::formula::to_display).as_deref(), Some("=ROWS(FILTER(Ledger[Code],Ledger[Code]=\"A\"))"));
+    assert_eq!(range.formula(8, 2).map(excel::formula::to_display).as_deref(), Some("=ROWS(FILTER(Ledger[Code],Ledger[Code]=\"A\"))"));
     // a shared run reads back spelled out in every cell
     for r in 10..20 {
         assert_eq!(range.formula(r, 0), Some("$C$8/2"), "row {r}");
@@ -86,7 +86,7 @@ fn appending_to_a_table_fills_its_formulas_and_grows_it() {
     let mut ed = Editor::from_bytes(sample()).unwrap();
     ed.append(
         "Ledger",
-        TableAppend::new().set("Month", NewValue::Date(xlcraft::date::serial(2026, 12, 1))).set("Code", "B").set("Amount", 10.0),
+        TableAppend::new().set("Month", NewValue::Date(excel::date::serial(2026, 12, 1))).set("Code", "B").set("Amount", 10.0),
     )
     .unwrap();
     ed.append("Ledger", TableAppend::new().set("Code", "A & <B>").set("Amount", 20.0)).unwrap();
@@ -98,7 +98,7 @@ fn appending_to_a_table_fills_its_formulas_and_grows_it() {
     let table = book.table("Ledger").unwrap();
     assert_eq!(table.area, Area::new(0, 0, 5, 4));
     let range = book.range_with_formulas("Data").unwrap();
-    assert_eq!(range.get(4, 0), Value::Date(xlcraft::date::serial(2026, 12, 1)));
+    assert_eq!(range.get(4, 0), Value::Date(excel::date::serial(2026, 12, 1)));
     assert_eq!(range.get(4, 2), Value::Number(10.0));
     assert_eq!(range.get(5, 1), Value::Text("A & <B>"));
     assert_eq!(range.formula(5, 4), Some("Ledger[[#This Row],[Amount]]*Ledger[[#This Row],[Rate]]"));

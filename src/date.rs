@@ -31,7 +31,7 @@ const EPOCH_1904: i64 = -24_107; // 1904-01-01
 /// The serial number Excel uses for a date (1900 date system, the default).
 ///
 /// ```
-/// assert_eq!(xlcraft::date::serial(2026, 11, 1), 46327.0);
+/// assert_eq!(excel::date::serial(2026, 11, 1), 46327.0);
 /// ```
 pub fn serial(year: i32, month: u32, day: u32) -> f64 {
     let days = days_from_civil(year as i64, month, day) - EPOCH_1900;
@@ -72,7 +72,7 @@ impl DateTime {
 /// system (`Workbook::is_1904`).
 ///
 /// ```
-/// let d = xlcraft::date::from_serial(46327.5, false);
+/// let d = excel::date::from_serial(46327.5, false);
 /// assert_eq!((d.year, d.month, d.day, d.hour), (2026, 11, 1, 12));
 /// ```
 pub fn from_serial(serial: f64, date1904: bool) -> DateTime {

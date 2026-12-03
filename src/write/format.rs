@@ -81,7 +81,7 @@ impl BorderStyle {
 /// register it with [`super::Workbook::add_format`], and use the [`FormatId`] it gives back.
 ///
 /// ```
-/// use xlcraft::write::{Color, Format};
+/// use excel::write::{Color, Format};
 /// let money = Format::new().num_format("#,##0.00;[Red]-#,##0.00");
 /// let heading = Format::new().bold().font_color(Color::WHITE).fill(Color::hex("#1F3864"));
 /// ```
