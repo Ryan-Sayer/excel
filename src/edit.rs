@@ -892,14 +892,15 @@ fn grow_table_xml(xml: &[u8], area: Area, new_last: u32) -> Result<Vec<u8>> {
 fn full_calc_on_load(xml: &[u8]) -> Vec<u8> {
     let text = String::from_utf8_lossy(xml).into_owned();
     if let Some(at) = text.find("<calcPr") {
-        let end = at + text[at..].find('>').unwrap_or(0);
+        // A tag cut off without its `>` runs to the end of the part.
+        let end = text[at..].find('>').map_or(text.len(), |i| at + i);
         let tag = &text[at..end];
         let new_tag = if tag.contains("fullCalcOnLoad=") {
-            let mut t = tag.replace("fullCalcOnLoad=\"0\"", "fullCalcOnLoad=\"1\"");
-            t = t.replace("fullCalcOnLoad=\"false\"", "fullCalcOnLoad=\"1\"");
-            t
+            ["fullCalcOnLoad=\"0\"", "fullCalcOnLoad=\"false\"", "fullCalcOnLoad='0'", "fullCalcOnLoad='false'"]
+                .iter()
+                .fold(tag.to_string(), |t, off| t.replace(off, "fullCalcOnLoad=\"1\""))
         } else {
-            format!("<calcPr fullCalcOnLoad=\"1\"{}", &tag[7..])
+            format!("<calcPr fullCalcOnLoad=\"1\"{}", tag.get(7..).unwrap_or(""))
         };
         return format!("{}{}{}", &text[..at], new_tag, &text[end..]).into_bytes();
     }

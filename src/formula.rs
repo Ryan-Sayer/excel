@@ -135,6 +135,8 @@ fn lex(formula: &str) -> Vec<Token> {
                 Kind::Punct
             }
         };
+        // An escape or quote at the very end can step past the last character.
+        i = i.min(chars.len());
         tokens.push(Token { kind, text: chars[start..i].iter().collect() });
     }
     tokens

@@ -46,3 +46,17 @@ fn formula_cut_off_after_a_spill_reference() {
 fn edit_1() {
     read_and_edit(include_bytes!("fuzz/edit-1.xlsx").to_vec());
 }
+
+#[test]
+fn formula_2() {
+    let text = String::from_utf8_lossy(include_bytes!("fuzz/formula-2")).into_owned();
+    let stored = excel::formula::to_file(&text, None);
+    let _ = excel::formula::to_display(&stored.text);
+    let _ = excel::formula::to_file(&text, Some("Table1"));
+    let _ = excel::formula::to_display(&text);
+}
+
+#[test]
+fn edit_2() {
+    read_and_edit(include_bytes!("fuzz/edit-2.xlsx").to_vec());
+}
