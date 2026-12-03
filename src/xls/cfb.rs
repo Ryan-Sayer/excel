@@ -168,7 +168,8 @@ impl<'a> Compound<'a> {
         if entry.size >= self.mini_cutoff {
             return self.chain(entry.start, entry.size);
         }
-        let mut out = Vec::with_capacity(entry.size as usize);
+        // The size comes from the file: never let it pick the allocation, only the mini stream can.
+        let mut out = Vec::with_capacity((entry.size as usize).min(self.mini_stream.len()));
         let mut s = entry.start;
         let mut steps = 0;
         while s < END_OF_CHAIN && (out.len() as u64) < entry.size {

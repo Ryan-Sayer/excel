@@ -709,6 +709,9 @@ fn merged_cells_of(part: &str, mut stream: impl std::io::Read) -> Result<Vec<Are
         }
         let from = tail.len().saturating_sub(OVERLAP);
         tail.extend_from_slice(&buf[..n]);
+        if tail.len() > crate::zip::MAX_PART {
+            return Err(crate::error::xml_error(part, "what follows the cells is too big to read"));
+        }
         if let Some(at) = memchr::memmem::rfind(&tail[from..], TAG).map(|i| from + i) {
             // The tag's `<` is a few bytes back (`<`, `</` or `</x:`).
             let lt = memchr::memrchr(b'<', &tail[at.saturating_sub(8)..at]).map(|i| at.saturating_sub(8) + i);

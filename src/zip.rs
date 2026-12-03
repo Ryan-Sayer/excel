@@ -16,6 +16,11 @@ const END: u32 = 0x0605_4b50;
 const END64: u32 = 0x0606_4b50;
 const END64_LOCATOR: u32 = 0x0706_4b50;
 
+/// A part read whole may inflate to at most this. A part that inflates past it is a ZIP bomb, not a
+/// workbook: a few megabytes of deflate can otherwise ask for many gigabytes. Sheets read row by row
+/// are streamed and do not count against it.
+pub(crate) const MAX_PART: usize = 1 << 30;
+
 /// One file inside the package, as the central directory describes it.
 #[derive(Debug, Clone)]
 pub(crate) struct Entry {
@@ -177,7 +182,7 @@ impl Archive {
             0 => Ok(raw.to_vec()),
             8 => {
                 // The declared size is a hint only: never trust it for more than a sensible first allocation.
-                let mut out = Vec::with_capacity((entry.size as usize).min(512 << 20));
+                let mut out = Vec::with_capacity((entry.size as usize).min(64 << 20));
                 let mut inflater = Decompress::new(false);
                 loop {
                     let before_in = inflater.total_in() as usize;
@@ -187,6 +192,9 @@ impl Archive {
                     let status = inflater
                         .decompress_vec(&raw[before_in..], &mut out, FlushDecompress::Finish)
                         .map_err(|e| Error::Zip(format!("{}: {e}", entry.name)))?;
+                    if out.len() > MAX_PART {
+                        return Err(Error::Zip(format!("{}: inflates past {} MiB", entry.name, MAX_PART >> 20)));
+                    }
                     match status {
                         Status::StreamEnd => break,
                         _ if inflater.total_in() as usize == raw.len() && out.len() < out.capacity() => {

@@ -514,6 +514,10 @@ impl<'wb> Rows<'wb> {
             self.start = 0;
         }
         let old = self.buf.len();
+        // A row (or the run before `sheetData`) that never ends would otherwise grow the window forever.
+        if old + want > crate::zip::MAX_PART {
+            return Err(xml_error(&self.part, "a row is too big to read"));
+        }
         self.buf.resize(old + want, 0);
         let mut got = 0;
         while got < want {

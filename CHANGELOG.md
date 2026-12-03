@@ -7,6 +7,15 @@ bumps the minor number).
 
 ## [Unreleased]
 
+### Security
+
+- A part read whole (shared strings, styles, the workbook, tables, a sheet the editor rewrites) may
+  inflate to at most 1 GiB. Before, a small crafted `.xlsx` (a ZIP bomb) could ask for many
+  gigabytes and take the process down.
+- Reading a sheet row by row refuses a row, or the text after the cells, that grows past 1 GiB.
+- A crafted `.xls` header could make the reader ask for gigabytes up front for a tiny stream, which
+  aborts the process; the allocation is now bounded by the data actually in the file.
+
 ## [0.2.0] - 2026-12-03
 
 Everything since 0.1.1.
