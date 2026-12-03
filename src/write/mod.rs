@@ -285,9 +285,7 @@ impl Workbook {
     /// # Ok::<(), excel::Error>(())
     /// ```
     pub fn save(&mut self, path: impl AsRef<Path>) -> Result<()> {
-        let bytes = self.to_bytes()?;
-        std::fs::write(path, bytes)?;
-        Ok(())
+        crate::edit::save_atomically(path.as_ref(), &self.to_bytes()?)
     }
 
     /// The workbook as `.xlsx` bytes: for an HTTP response, a database, or a test.

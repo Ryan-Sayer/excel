@@ -66,6 +66,18 @@ impl From<i64> for NewValue {
         NewValue::Number(n as f64)
     }
 }
+impl From<i32> for NewValue {
+    fn from(n: i32) -> Self {
+        NewValue::Number(f64::from(n))
+    }
+}
+
+impl From<u32> for NewValue {
+    fn from(n: u32) -> Self {
+        NewValue::Number(f64::from(n))
+    }
+}
+
 impl From<&str> for NewValue {
     fn from(s: &str) -> Self {
         NewValue::Text(s.to_string())
@@ -123,7 +135,13 @@ impl TableAppend {
 fn check_value(value: &NewValue) -> Result<()> {
     match value {
         NewValue::Number(n) | NewValue::Date(n) if !n.is_finite() => Err(Error::Invalid(format!("{n} cannot be stored in a cell"))),
-        NewValue::Text(s) if s.chars().count() > 32_767 => Err(Error::Invalid("text over 32,767 characters".into())),
+        // Excel counts UTF-16 units, so an emoji counts twice.
+        NewValue::Text(s) if s.len() > 32_767 && s.encode_utf16().count() > 32_767 => {
+            Err(Error::Invalid("text over 32,767 characters".into()))
+        }
+        NewValue::Formula(f) if f.trim_start().trim_start_matches('=').encode_utf16().count() > 8192 => {
+            Err(Error::Invalid("formula over 8,192 characters".into()))
+        }
         _ => Ok(()),
     }
 }
@@ -333,15 +351,24 @@ impl Editor {
     /// # Ok::<(), excel::Error>(())
     /// ```
     pub fn set_cell(&mut self, sheet: &str, row: u32, col: u16, value: impl Into<NewValue>) -> Result<&mut Self> {
-        if !self.wb.sheets.iter().any(|s| s.name == sheet) {
-            return Err(Error::NoSuchSheet(sheet.to_string()));
+        // Sheet names match as in Excel: exactly first, then ignoring case.
+        let info = self
+            .wb
+            .sheets
+            .iter()
+            .find(|s| s.name == sheet)
+            .or_else(|| self.wb.sheets.iter().find(|s| s.name.eq_ignore_ascii_case(sheet)))
+            .ok_or_else(|| Error::NoSuchSheet(sheet.to_string()))?;
+        if !info.is_worksheet() {
+            return Err(Error::Unsupported(format!("{:?} is a chart or other sheet without cells", info.name)));
         }
+        let sheet = info.name.clone();
         if row > MAX_ROW || col > MAX_COL {
             return Err(Error::Invalid(format!("{} is outside the sheet", crate::cell::cell_name(row, col))));
         }
         let value = value.into();
         check_value(&value)?;
-        self.cells.push((sheet.to_string(), row, col, value));
+        self.cells.push((sheet, row, col, value));
         Ok(self)
     }
 
@@ -366,17 +393,7 @@ impl Editor {
     /// # Ok::<(), excel::Error>(())
     /// ```
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
-        let path = path.as_ref();
-        let bytes = self.to_bytes()?;
-        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("workbook.xlsx");
-        let temp = dir.join(format!(".{name}.excel-{}.tmp", std::process::id()));
-        std::fs::write(&temp, bytes)?;
-        if let Err(e) = std::fs::rename(&temp, path) {
-            let _ = std::fs::remove_file(&temp);
-            return Err(e.into());
-        }
-        Ok(())
+        save_atomically(path.as_ref(), &self.to_bytes()?)
     }
 
     /// The edited workbook as bytes. Nothing is written anywhere; the editor is unchanged and may be
@@ -1136,6 +1153,20 @@ fn remove_element(xml: &[u8], element: &[u8], matches: impl Fn(&crate::xml::Tag<
             _ => {}
         }
     }
+}
+
+/// Writes the file next to the old one under a temporary name, then swaps it in, so a crash halfway
+/// never leaves half a workbook where the old one was.
+pub(crate) fn save_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("workbook.xlsx");
+    let temp = dir.join(format!(".{name}.excel-{}.tmp", std::process::id()));
+    std::fs::write(&temp, bytes)?;
+    if let Err(e) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -7,6 +7,8 @@ bumps the minor number).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-03
+
 Everything since 0.1.1.
 
 ### Breaking changes
@@ -90,6 +92,8 @@ Everything since 0.1.1.
 - Relationship targets with backslashes and part names with a leading slash resolve.
 - UTF-16 XML parts are read.
 - Huge date serials are clamped, and crafted references no longer overflow.
+- `range_in` refuses a back-to-front `Area` with a clear error, and `Area::height`/`width` no longer
+  panic on one.
 - A long number format used by thousands of styles is stored once.
 - Cell records inside an `.xls` chart are no longer read as cells.
 - A time just under a whole second reads as the second it displays.
@@ -117,11 +121,16 @@ Everything since 0.1.1.
 - Note shape numbers no longer collide across sheets or past 1,024 notes on a sheet; more than 65,530
   links on a sheet are refused; truncated or looping pictures are errors, not panics or hangs.
 - Writing a workbook twice is an error, where it used to give empty sheets without a word.
+- `write::Workbook::save` writes to a temporary file and swaps it in, as the editor does, so a crash
+  halfway never leaves half a workbook.
 - One escaping module now serves the writer and the editor.
 
 #### Editing (from bug reports against umya-spreadsheet; `tests/from_umya_spreadsheet.rs`)
 
-- The editor refuses NaN and infinity, text over 32,767 characters, and cells outside the sheet.
+- The editor refuses NaN and infinity, text over 32,767 characters (counted in UTF-16, as Excel
+  does), formulas over 8,192 characters, and cells outside the sheet.
+- `Editor::set_cell` matches sheet names ignoring case, as Excel does, and refuses chart sheets.
+- `NewValue` converts from `i32` and `u32`.
 - New cells keep the namespace prefix of a sheet that uses one (`x:`).
 - New cells take the style of their row or column, as typing in Excel does.
 
@@ -135,7 +144,6 @@ Everything since 0.1.1.
 
 ### Changed
 
-- Version in `Cargo.toml` is 0.1.2.
 - `[package.metadata.docs.rs]` passes `--cfg docsrs`, so docs.rs labels items that need a feature.
 
 ## [0.1.1] - 2026-12-03
@@ -170,6 +178,7 @@ First release, published as `excel`.
   module; the `cell` module and `Area`; `is_open_in_excel`.
 - Dual licence, MIT or Apache-2.0.
 
-[Unreleased]: https://github.com/Ryan-Sayer/excel/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/Ryan-Sayer/excel/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Ryan-Sayer/excel/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/Ryan-Sayer/excel/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Ryan-Sayer/excel/releases/tag/v0.1.0

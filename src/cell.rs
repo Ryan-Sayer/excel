@@ -220,22 +220,14 @@ impl Area {
         (self.first_row..=self.last_row).contains(&row) && (self.first_col..=self.last_col).contains(&col)
     }
 
-    /// The number of rows the area covers.
-    ///
-    /// # Panics
-    ///
-    /// In a debug build, when `last_row` is before `first_row`.
+    /// The number of rows the area covers. A back-to-front area counts as one row.
     pub fn height(&self) -> u32 {
-        (self.last_row - self.first_row).saturating_add(1)
+        self.last_row.saturating_sub(self.first_row).saturating_add(1)
     }
 
-    /// The number of columns the area covers.
-    ///
-    /// # Panics
-    ///
-    /// In a debug build, when `last_col` is before `first_col`.
+    /// The number of columns the area covers. A back-to-front area counts as one column.
     pub fn width(&self) -> u16 {
-        self.last_col - self.first_col + 1
+        self.last_col.saturating_sub(self.first_col).saturating_add(1)
     }
 }
 

@@ -570,7 +570,8 @@ impl Workbook {
     ///
     /// # Errors
     ///
-    /// Those of [`range`](Workbook::range).
+    /// Those of [`range`](Workbook::range), and [`Error::Invalid`] when the area is back to front
+    /// (its last row or column before its first; [`Area::parse`] puts corners in order for you).
     ///
     /// ```
     /// # let bytes = {
@@ -586,6 +587,13 @@ impl Workbook {
     /// # Ok::<(), excel::Error>(())
     /// ```
     pub fn range_in(&self, sheet: &str, area: Area) -> Result<Range<'_>> {
+        if area.first_row > area.last_row || area.first_col > area.last_col {
+            return Err(Error::Invalid(format!(
+                "the area is back to front: its last corner, {}, comes before its first, {}",
+                crate::cell::cell_name(area.last_row, area.last_col),
+                crate::cell::cell_name(area.first_row, area.first_col)
+            )));
+        }
         Range::read(self, &self.worksheet_part(sheet)?, Some(area), false)
     }
 
