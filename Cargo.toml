@@ -1,9 +1,9 @@
 [package]
 name = "excel"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
-description = "Read, write and edit Excel workbooks (.xlsx, .xlsm, .xls) in pure Rust. Fast, and edits keep everything else in the file untouched."
+description = "Read, write and edit Excel workbooks (.xlsx, .xlsm, .xls) in pure Rust. Edits keep everything else in the file untouched."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Ryan-Sayer/excel"
 readme = "README.md"

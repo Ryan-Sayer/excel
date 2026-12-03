@@ -2,11 +2,11 @@
 
 [![crates.io](https://img.shields.io/crates/v/excel.svg)](https://crates.io/crates/excel) [![docs.rs](https://img.shields.io/docsrs/excel)](https://docs.rs/excel)
 
-Read, write and edit Excel workbooks in Rust. Fast, pure Rust, no Office needed.
+Read, write and edit Excel workbooks in Rust. Pure Rust, no Office needed.
 
-I built this because I had a 10 MB workbook that a Python script was rebuilding with XlsxWriter, and
-it took 36 seconds every time. In Rust there's calamine for reading and rust_xlsxwriter for writing,
-but nothing could open a workbook someone actually uses, add a few rows, and save it without
+I built this because I needed to build and update a big workbook from Rust instead of a Python
+script. In Rust there's calamine for reading and rust_xlsxwriter for writing, but nothing could
+open a workbook someone actually uses, add a few rows, and save it without
 breaking something. So this does all three in one crate: read, write, and edit in place.
 
 ```sh
@@ -42,18 +42,6 @@ editor.append("Sales", TableAppend::new().set("Customer", "Another").set("Amount
 editor.save("sales.xlsx")?;
 # Ok::<(), excel::Error>(())
 ```
-
-## Speed
-
-Tested on a real 10 MB workbook with 1.4 million cells (one sheet alone is 134 MB of XML), on a
-20-thread laptop:
-
-| | excel | the alternative |
-| --- | --- | --- |
-| Build and save the whole workbook | 1.4 s | Python XlsxWriter: 36 s |
-| Add rows to a table and save | 0.37 s | nothing else does this |
-
-Reading it back, every cell matched calamine exactly.
 
 ## What it does
 

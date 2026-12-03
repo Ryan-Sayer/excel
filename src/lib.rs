@@ -1,4 +1,4 @@
-//! Fast, pure-Rust Excel workbooks.
+//! Pure-Rust Excel workbooks.
 //!
 //! - [`Workbook`] reads `.xlsx`/`.xlsm`: values, dates, formulas, tables and defined names, streaming
 //!   rows so a huge sheet never sits in memory whole. It reads Excel 97–2003 `.xls` (BIFF8) values
