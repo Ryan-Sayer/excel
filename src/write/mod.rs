@@ -11,15 +11,20 @@
 //! # Ok::<(), excel::Error>(())
 //! ```
 
+mod chart;
+mod drawing;
 mod features;
 mod format;
+mod image;
 mod sheet;
 
 use std::collections::HashMap;
 use std::path::Path;
 
+pub use chart::{Chart, ChartKind, Grouping, Legend, Series};
 pub use features::{Hyperlink, Note};
 pub use format::{Align, BorderStyle, Color, Format, FormatId, VAlign};
+pub use image::{Image, ImageFormat};
 pub use sheet::{CellValue, DataValidation, Rule, Table, TableColumn, Worksheet};
 
 use crate::error::{Error, Result};
@@ -194,6 +199,7 @@ impl Workbook {
                 rels: features::SheetRels::default(),
                 link_rids: Vec::new(),
                 legacy_rid: None,
+                drawing_rel: None,
             });
         }
         // 2. The shared string table, in first-use order.
@@ -247,6 +253,8 @@ impl Workbook {
         let mut overrides: Vec<(String, &str)> = Vec::new();
         let mut table_no = 0usize;
         let mut note_sheets = 0usize;
+        let (mut drawing_no, mut chart_no) = (0usize, 0usize);
+        let mut media = drawing::Media::default();
         let any_dynamic = prepared.iter().any(|p| p.cells.iter().any(|c| matches!(c.data, Data::Formula { dynamic: true, .. })));
         for (i, (ws, p)) in self.sheets.iter().zip(prepared.iter_mut()).enumerate() {
             for t in &ws.tables {
@@ -273,6 +281,19 @@ impl Workbook {
                     format!("/xl/comments{note_sheets}.xml"),
                     "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml",
                 ));
+            }
+            if !ws.drawings.is_empty() {
+                drawing_no += 1;
+                let built = drawing::build(&ws.drawings, &mut media, &mut chart_no);
+                p.drawing_rel = Some(p.rels.add("drawing", format!("../drawings/drawing{drawing_no}.xml"), false));
+                parts.push(NewPart::whole(format!("xl/drawings/drawing{drawing_no}.xml"), built.drawing));
+                parts.push(NewPart::whole(format!("xl/drawings/_rels/drawing{drawing_no}.xml.rels"), built.rels));
+                overrides
+                    .push((format!("/xl/drawings/drawing{drawing_no}.xml"), "application/vnd.openxmlformats-officedocument.drawing+xml"));
+                for c in built.charts {
+                    overrides.push((format!("/{}", c.name), "application/vnd.openxmlformats-officedocument.drawingml.chart+xml"));
+                    parts.push(c);
+                }
             }
             if !p.rels.is_empty() {
                 parts.push(NewPart::whole(format!("xl/worksheets/_rels/sheet{}.xml.rels", i + 1), rels_xml(&p.rels.inner_xml())));
@@ -377,6 +398,9 @@ impl Workbook {
         if note_sheets > 0 {
             ct.push_str("<Default Extension=\"vml\" ContentType=\"application/vnd.openxmlformats-officedocument.vmlDrawing\"/>");
         }
+        for (ext, kind) in &media.extensions {
+            ct.push_str(&format!("<Default Extension=\"{ext}\" ContentType=\"{kind}\"/>"));
+        }
         let mut all_overrides: Vec<(String, &str)> = vec![
             ("/docProps/app.xml".into(), "application/vnd.openxmlformats-officedocument.extended-properties+xml"),
             ("/docProps/core.xml".into(), "application/vnd.openxmlformats-package.core-properties+xml"),
@@ -430,6 +454,7 @@ impl Workbook {
             items.push(Item::New(NewPart::whole("xl/metadata.xml", METADATA.as_bytes().to_vec())));
         }
         items.extend(parts.into_iter().map(Item::New));
+        items.extend(media.parts().map(Item::New));
         write_package(items, self.level)
     }
 }
