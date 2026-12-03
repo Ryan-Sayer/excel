@@ -199,6 +199,25 @@ impl Workbook {
                 xls: Some(book.data),
             });
         }
+        if !bytes.starts_with(b"PK") {
+            if crate::xls::xml2003::is_xml_spreadsheet(&bytes) {
+                let book = crate::xls::xml2003::read(&bytes)?;
+                return Ok(Workbook {
+                    archive: Archive::empty(),
+                    sheets: book.sheets,
+                    names: Vec::new(),
+                    date1904: book.date1904,
+                    strings: book.strings,
+                    styles: book.styles,
+                    xls: Some(book.data),
+                });
+            }
+            if looks_like_text(&bytes) {
+                return Err(Error::Unsupported(
+                    "this is plain text (such as CSV or tab-separated values) saved with an Excel file name, not a workbook".into(),
+                ));
+            }
+        }
         let archive = Archive::new(bytes)?;
         let wb = read_workbook(&archive)?;
         let strings = match wb.rels.iter().find(|r| r.is("sharedStrings")) {
@@ -351,6 +370,17 @@ impl Workbook {
             Slot::Error(e) => Value::Error(e),
         }
     }
+}
+
+/// True when the start of a file is readable text: valid UTF-8 (a character may be cut at the end),
+/// with no control characters other than tabs and line breaks.
+fn looks_like_text(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(4096)];
+    let valid = match std::str::from_utf8(head) {
+        Ok(_) => true,
+        Err(e) => e.error_len().is_none() && e.valid_up_to() + 4 > head.len(),
+    };
+    !head.is_empty() && valid && head.iter().all(|&b| b >= 0x20 || matches!(b, b'\t' | b'\n' | b'\r'))
 }
 
 /// The `<mergeCell ref="…">` areas of a worksheet part. They come after `</sheetData>`, so the part

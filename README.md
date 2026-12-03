@@ -77,6 +77,10 @@ for sale in range.deserialize::<Sale>() {
 - **Read old `.xls` files** (Excel 97 to 2003) through the same `open`, `rows` and `range`. You get
   values, dates, merged cells and sheet names. Checked against calamine on 271 real workbooks
   (937,569 cells), and every value matched.
+- **Read "XML Spreadsheet 2003" files**, the plain-XML format many bank, payroll and accounting
+  exports still save with an `.xls` name (calamine can't open these). Same `open`, `rows` and
+  `range`: values, dates, number formats, merged cells and hidden sheets. A CSV or tab-separated file
+  saved with an Excel name gets a clear error saying so.
 - **Write** new workbooks: formats, tables with calculated columns, dynamic-array formulas,
   conditional formatting, data validation, frozen panes and column widths, hyperlinks (web, email,
   file, or a place in the workbook), notes, filters on a plain range, rich text with several fonts in

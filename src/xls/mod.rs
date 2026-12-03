@@ -5,6 +5,7 @@
 //! [`Range`](crate::Range) as an `.xlsx`.
 
 mod cfb;
+pub(crate) mod xml2003;
 
 use std::collections::HashMap;
 
