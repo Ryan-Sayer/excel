@@ -1,4 +1,7 @@
-//! Compares two workbooks sheet by sheet: values, and formulas as Excel shows them.
+//! Compares two workbooks sheet by sheet: values, and formulas as Excel shows them. For each sheet it
+//! prints how many cells differ and the first few differences. Handy for checking that an edit changed
+//! only what you meant it to.
+//!
 //! usage: cargo run --release --example diff_books -- <a.xlsx> <b.xlsx>
 fn main() {
     let a: Vec<String> = std::env::args().collect();

@@ -1,0 +1,169 @@
+# Changelog
+
+All notable changes to this crate are written here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html) (before 1.0, a change that breaks the API
+bumps the minor number).
+
+## [Unreleased]
+
+Everything since 0.1.1.
+
+### Breaking changes
+
+- **Cell errors are a type.** `Value::Error` and `write::CellValue::Error` now hold a `CellError`
+  instead of text, so you match `CellError::NotAvailable` rather than compare `"#N/A"`. It covers
+  every error Excel writes (`#NULL!`, `#DIV/0!`, `#VALUE!`, `#REF!`, `#NAME?`, `#NUM!`, `#N/A`,
+  `#GETTING_DATA`, `#SPILL!`, `#CALC!`, `#FIELD!`, `#BLOCKED!`, `#CONNECT!`, `#BUSY!`, `#UNKNOWN!`,
+  `#EXTERNAL!` and `#PYTHON!`). `as_str()`, `Display` and `FromStr` give the text back. An error
+  spelling the crate does not know still reads as `#VALUE!`.
+- `SheetInfo` has a new public field, `kind`, and `Error` has a new variant, `Deserialize`
+  (`Error` is `#[non_exhaustive]`, so a `match` with a `_` arm is unaffected).
+
+### Added
+
+#### Reading
+
+- **Sheet kinds.** `SheetInfo::kind` says whether a tab is a worksheet, a chart sheet, a dialog sheet,
+  an Excel 4 macro sheet or a VBA module (`SheetKind`), and `SheetInfo::is_worksheet()` tests for
+  cells. Asking for the rows or range of any other kind is an `Error::Unsupported`.
+- **Merged cells.** `Workbook::merged_cells(sheet)` for `.xlsx` and `.xls`. It reads only what comes
+  after the cell data, so it keeps little in memory and is never part of `rows()` or `range()`.
+- **Partial reads.** `Workbook::range_in(sheet, area)` reads only the cells inside an `Area`, skipping
+  other rows as it goes, and gives a grid covering exactly that area.
+- **Any reader.** `Workbook::from_reader` opens a workbook from anything that implements `Read`.
+- **`Range::cells()`** lists every cell with something in it as `(row, col, value)`.
+- **Rows into your own types with serde** (the `serde` feature): `Range::deserialize` takes the heading
+  row as field names, and `&str` fields borrow from the workbook instead of copying.
+  `Row::headings` and `Row::deserialize` do the same while streaming a sheet too big for memory.
+  `Error::Deserialize` names the row (as Excel numbers it) and the column.
+- **chrono dates** (the `chrono` feature): `Value::as_datetime`, `as_date`, `as_time` and
+  `as_duration`, and `date::to_chrono` and `date::to_chrono_duration`.
+- **XML Spreadsheet 2003.** The plain-XML format that bank, payroll and accounting exports often save
+  with an `.xls` name now reads through the same `open`, `rows` and `range` as an `.xls`: values,
+  dates, number formats, merged cells and hidden sheets. Formulas (stored in R1C1 form) and defined
+  names are not read.
+- **A text file with an Excel name** (CSV, tab-separated, HTML) now gives an `Error::Unsupported` that
+  says it is plain text, instead of "no end of central directory".
+
+#### Writing
+
+- **Hyperlinks** (`Worksheet::hyperlink`, `Hyperlink`): web, email, file, or a place in the workbook,
+  with display text and a tip. Without a format a link looks like a link.
+- **Notes** (`Worksheet::note`, `Note`), with an author and a size.
+- **Autofilter** on a plain range (`Worksheet::autofilter`). Excel's hidden `_xlnm._FilterDatabase` name
+  is written for it.
+- **Rich text** (`Worksheet::write_rich`): pieces of one cell in different fonts.
+- **Pictures** (`Image`, `Worksheet::insert_image`): PNG, JPEG and GIF, sized from the file header,
+  with scale, size, offset and alt text. Identical pictures are stored once.
+- **Charts** (`Chart`, `ChartKind`, `Series`, `Grouping`, `Legend`, `Worksheet::insert_chart`):
+  column, bar, line, pie, doughnut, scatter and area; plain, stacked or percent stacked; with titles,
+  axis titles, legend position, series names and colours, size, offset and alt text.
+- Each sheet now keeps one list of relationships that tables, links, notes and drawings all add to.
+
+#### Documentation and tooling
+
+- **A guide in the crate docs** (`excel::guide`), with a chapter for each job, and every public item
+  documented with examples that run as documentation tests.
+- A fuller README, and `examples/README.md` listing every example.
+- **Fuzzing.** `fuzz/` has four cargo-fuzz targets (`open`, `sheet_parts`, `edit`, `formula`) seeded
+  from made-up workbooks, and `.github/workflows/fuzz.yml` runs each on demand and every Sunday.
+- `examples/survey.rs` reads every workbook under a folder with this crate and calamine, compares
+  every cell and tries an edit round trip in memory.
+- Examples `bench_read`, `bench_write`, `write_features`, `write_drawings` and `write_edge_cases`.
+- CI checks every feature.
+
+### Fixed
+
+#### Reading (from bug reports against calamine; `tests/from_calamine.rs`)
+
+- The 1904 date flag was lost when an extension repeated the `workbookPr` element.
+- A sheet with a few cells very far apart (a stray value in `XFD1048576`) made `range` ask for billions
+  of cells and abort. It now refuses with an error that points to `rows` and `range_in`.
+- Text in `<v>` of an inline string, and CDATA inside `<v>`, are read.
+- Relationship targets with backslashes and part names with a leading slash resolve.
+- UTF-16 XML parts are read.
+- Huge date serials are clamped, and crafted references no longer overflow.
+- A long number format used by thousands of styles is stored once.
+- Cell records inside an `.xls` chart are no longer read as cells.
+- A time just under a whole second reads as the second it displays.
+- Number formats that only look like dates no longer make numbers into dates.
+- Strict Open XML workbooks, a workbook part not called `workbook.xml`, and a minimal package with the
+  workbook at the root open.
+
+#### Writing (from bug reports against rust_xlsxwriter; `tests/from_xlsxwriter.rs`)
+
+- U+FFFE, U+FFFF and control characters in text and attributes are escaped, so the XML stays legal.
+- Table headings holding tabs, returns or `_x000D_` text match their header cells.
+- A table that is only a heading row, a table name that reads as a cell or R1C1 reference, a table
+  name used twice in a workbook, an empty heading, and a table area that is back to front are refused.
+- NaN and infinity as a formula's cached result are refused.
+- Limits count UTF-16 code units, so emoji count twice: text in cells, notes, rich text and sheet
+  names.
+- Sheet names that need quotes in chart ranges are quoted; a name local to a sheet uses the right
+  zero-based sheet number.
+- Overlapping merges, and merges over tables, are refused. So are data validation lists and messages
+  over Excel's limits, formulas over 8,192 characters, font names over 31 characters, number formats
+  over 255, and a workbook with every sheet hidden.
+- Column widths and formats no longer spread to neighbouring columns or past the last column; row
+  heights and formats on rows with no cells are kept; font sizes that are not numbers are ignored.
+- Newer functions typed in lower case still get their `_xlfn.` prefix.
+- Note shape numbers no longer collide across sheets or past 1,024 notes on a sheet; more than 65,530
+  links on a sheet are refused; truncated or looping pictures are errors, not panics or hangs.
+- Writing a workbook twice is an error, where it used to give empty sheets without a word.
+- One escaping module now serves the writer and the editor.
+
+#### Editing (from bug reports against umya-spreadsheet; `tests/from_umya_spreadsheet.rs`)
+
+- The editor refuses NaN and infinity, text over 32,767 characters, and cells outside the sheet.
+- New cells keep the namespace prefix of a sheet that uses one (`x:`).
+- New cells take the style of their row or column, as typing in Excel does.
+
+#### Found by fuzzing (`tests/fuzz_regressions.rs`)
+
+- `formula::to_file` sliced backwards on a formula cut off right after `[@`, and stepped past the end
+  on a structured reference ending in its `'` escape.
+- The editor underflowed on a row numbered `r="0"`, a huge row number overflowed the next one, and
+  the editor sliced an empty string when `workbook.xml`'s `<calcPr` had no closing `>`. It now also
+  turns on `fullCalcOnLoad` that was written with single quotes.
+
+### Changed
+
+- Version in `Cargo.toml` is 0.1.2.
+- `[package.metadata.docs.rs]` passes `--cfg docsrs`, so docs.rs labels items that need a feature.
+
+## [0.1.1] - 2026-12-03
+
+### Changed
+
+- The README and docs no longer compare speed with other crates.
+- Crates are published to crates.io from the release workflow, and the README has crates.io and
+  docs.rs badges.
+
+## [0.1.0] - 2026-12-03
+
+First release, published as `excel`.
+
+### Added
+
+- **Read** `.xlsx` and `.xlsm`: values, dates (with the 1904 system), formulas (shared formulas spelled
+  out for each cell), tables, defined names. `Workbook::rows` streams a sheet in constant memory;
+  `Workbook::range` reads a whole sheet into a grid on every core.
+- **Read Excel 97–2003 `.xls`** (BIFF8) through the same `Workbook`, `rows` and `range`: values, dates,
+  sheet names. A password-protected `.xls` is `Error::Encrypted`, and Excel 5.0/95 files are refused
+  by name. Checked against calamine on 271 real workbooks (937,569 cells).
+- **Write** new workbooks: formats, tables with calculated columns, dynamic-array formulas,
+  conditional formatting and data validation, frozen panes, column widths and row heights, defined
+  names, hidden sheets. Sheets are built and compressed on every core. Formulas are written the way
+  Excel shows them; the `_xlfn.`, `[#This Row]`, `ANCHORARRAY`, `_xleta.` and `_xlpm.` spellings the file
+  format needs are added for you.
+- **Edit** an existing workbook in place: append rows to a table (copying column styles and formulas
+  from the rows above, growing the table and conditional formats) or set cells, rewriting only the
+  rows that change and copying every other part exactly. Saving is atomic.
+- `formula::to_file`, `to_display`, `shift`, `has_relative_reference` and `can_share`; the `date`
+  module; the `cell` module and `Area`; `is_open_in_excel`.
+- Dual licence, MIT or Apache-2.0.
+
+[Unreleased]: https://github.com/Ryan-Sayer/excel/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/Ryan-Sayer/excel/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/Ryan-Sayer/excel/releases/tag/v0.1.0

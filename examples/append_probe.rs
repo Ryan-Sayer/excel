@@ -1,5 +1,11 @@
-//! Appends copies of a table's last row (its typed-in values only, as a paste would) and saves.
-//! usage: append_probe <in.xlsx> <table> <out.xlsx> <rows>
+//! Shows `Editor::append` on a real workbook: appends copies of a table's last row (its typed-in
+//! values only, as a paste would, so calculated columns fill themselves) and saves the result, then
+//! reads it back and prints how long the edit took and the new rows as Excel shows them. Use it to
+//! check an edit on your own file before you rely on it, and open the output in Excel.
+//!
+//! usage: cargo run --release --example append_probe -- <in.xlsx> <table> <out.xlsx> <rows>
+//!
+//! Set the environment variable `PLAIN` to copy text exactly instead of adding "(test N)" to it.
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let (input, table, out, n): (&str, &str, &str, usize) = (&a[1], &a[2], &a[3], a[4].parse().unwrap());

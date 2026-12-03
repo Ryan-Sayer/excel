@@ -13,6 +13,12 @@ breaking something. So this does all three in one crate: read, write, and edit i
 cargo add excel
 ```
 
+It needs Rust 1.88 or newer.
+
+## A quick tour
+
+Write a workbook, read it back, and add a row to its table:
+
 ```rust
 use excel::write::{Format, Table, TableColumn, Workbook};
 use excel::{Area, Editor, TableAppend};
@@ -43,7 +49,9 @@ editor.save("sales.xlsx")?;
 # Ok::<(), excel::Error>(())
 ```
 
-With the `serde` feature (`cargo add excel -F serde`):
+Rows and columns count from zero, so `(1, 1)` is `B2`.
+
+With the `serde` feature (`cargo add excel -F serde`), turn rows into your own structs:
 
 ```rust
 #[derive(serde::Deserialize)]
@@ -62,6 +70,26 @@ for sale in range.deserialize::<Sale>() {
 }
 # Ok::<(), excel::Error>(())
 ```
+
+To read a sheet too big for memory, stream it one row at a time:
+
+```rust
+let book = excel::Workbook::open("ledger.xlsx")?;
+let mut rows = book.rows("Data")?;
+while let Some(row) = rows.next_row()? {
+    println!("row {}: {:?}", row.index + 1, row.get(0));
+}
+# Ok::<(), excel::Error>(())
+```
+
+## Documentation
+
+- **[docs.rs/excel](https://docs.rs/excel)** has every type and function, with examples.
+- **[The guide](https://docs.rs/excel/latest/excel/guide/index.html)** is a short book with a chapter for
+  each job: getting started, reading, rows into structs, chrono dates, writing, editing, old and odd
+  files, errors, limits, performance and memory, and how the crate is tested.
+- [`examples/`](examples) has runnable programs, with a [README](examples/README.md) listing them.
+- [`CHANGELOG.md`](CHANGELOG.md) says what changed in each version.
 
 ## What it does
 
@@ -106,6 +134,9 @@ for sale in range.deserialize::<Sale>() {
   leave you with half a workbook.
 - Edited workbooks tell Excel to recalculate when they open, because new formula cells don't have a
   cached result yet.
+- The writer checks Excel's rules (sheet names, 32,767 characters of text, 8,192 characters of formula,
+  table names, link limits and the rest) before it writes, so you get an error instead of a file Excel
+  has to repair. The guide's limits chapter lists them.
 
 ## What it doesn't do (yet)
 
@@ -113,6 +144,25 @@ for sale in range.deserialize::<Sale>() {
 - Password-protected workbooks (decrypt them first)
 - Totals rows when adding to a table
 - Formulas and tables from `.xls` files, and editing `.xls`
+- It doesn't calculate formulas. A cell shows the result stored in the file, and Excel recalculates
+  when it opens a file the writer or the editor made.
+
+## Feature flags
+
+Both are off by default.
+
+| Feature | What it adds |
+| --- | --- |
+| `serde` | `Range::deserialize` and `Row::deserialize`: rows into your own types. |
+| `chrono` | `Value::as_datetime`, `as_date`, `as_time`, `as_duration` and `date::to_chrono`. |
+
+## How it's tested
+
+Besides its own tests, the crate has tests built from bug reports against other spreadsheet
+libraries (calamine, rust_xlsxwriter and umya-spreadsheet), each on a small made-up file. The reader,
+the editor and the formula translator are fuzzed every week, and what the fuzzer finds becomes a
+regression test. Examples write workbooks for opening in real Excel to check there's no repair
+prompt. All test data is made up. The guide's last chapter has the details.
 
 ## About the name
 
