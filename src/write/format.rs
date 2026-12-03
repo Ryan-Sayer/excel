@@ -428,6 +428,42 @@ fn font_xml(f: &Format, dxf: bool) -> Vec<u8> {
     s.into_bytes()
 }
 
+/// The `<rPr>` of one run of rich text: the font of a format, in the order Excel writes it.
+pub(crate) fn run_properties_xml(f: &Format) -> String {
+    let mut s = String::from("<rPr>");
+    if f.bold {
+        s.push_str("<b/>");
+    }
+    if f.italic {
+        s.push_str("<i/>");
+    }
+    if f.strike {
+        s.push_str("<strike/>");
+    }
+    if f.underline {
+        s.push_str("<u/>");
+    }
+    let size = f.font_size.unwrap_or(1100);
+    if size.is_multiple_of(100) {
+        s.push_str(&format!("<sz val=\"{}\"/>", size / 100));
+    } else {
+        s.push_str(&format!("<sz val=\"{}\"/>", size as f64 / 100.0));
+    }
+    match f.font_color {
+        Some(c) => s.push_str(&format!("<color rgb=\"{}\"/>", c.argb())),
+        None => s.push_str("<color theme=\"1\"/>"),
+    }
+    let name = f.font_name.as_deref().unwrap_or(DEFAULT_FONT);
+    s.push_str("<rFont val=\"");
+    s.push_str(&crate::xml::escape(name));
+    s.push_str("\"/><family val=\"2\"/>");
+    if name == DEFAULT_FONT {
+        s.push_str("<scheme val=\"minor\"/>");
+    }
+    s.push_str("</rPr>");
+    s
+}
+
 fn border_xml(f: &Format) -> Option<Vec<u8>> {
     if f.border.is_none() && f.border_bottom.is_none() {
         return None;

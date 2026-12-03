@@ -43,10 +43,16 @@ pub(crate) enum Cached {
 pub(crate) enum Data {
     Number(f64),
     Text(u32),
+    /// Rich text: an index into the sheet's rich strings.
+    Rich(u32),
     Bool(bool),
     Blank,
     Error(CellError),
-    Formula { id: u32, cached: Cached, dynamic: bool },
+    Formula {
+        id: u32,
+        cached: Cached,
+        dynamic: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -337,9 +343,13 @@ pub struct Worksheet {
     pub(crate) validations: Vec<DataValidation>,
     pub(crate) merges: Vec<Area>,
     pub(crate) gridlines: bool,
+    pub(crate) links: Vec<super::features::LinkRec>,
+    pub(crate) notes: Vec<super::features::NoteRec>,
+    pub(crate) filter: Option<Area>,
+    pub(crate) rich: Vec<Vec<super::features::Run>>,
 }
 
-fn check(row: u32, col: u16) -> Result<()> {
+pub(crate) fn check(row: u32, col: u16) -> Result<()> {
     if row > MAX_ROW || col > MAX_COL {
         return Err(Error::Invalid(format!("row {row}, column {col} is beyond Excel's last cell")));
     }
@@ -365,6 +375,10 @@ impl Worksheet {
             validations: Vec::new(),
             merges: Vec::new(),
             gridlines: true,
+            links: Vec::new(),
+            notes: Vec::new(),
+            filter: None,
+            rich: Vec::new(),
         }
     }
 
@@ -373,7 +387,7 @@ impl Worksheet {
         &self.name
     }
 
-    fn push(&mut self, row: u32, col: u16, style: Option<FormatId>, data: Data) -> Result<()> {
+    pub(crate) fn push(&mut self, row: u32, col: u16, style: Option<FormatId>, data: Data) -> Result<()> {
         check(row, col)?;
         self.cells.push(CellRec { row, col, style: style.map_or(0, |f| f.0), data });
         Ok(())
@@ -641,6 +655,8 @@ pub(crate) struct Prepared {
     pub cells: Vec<CellRec>,
     /// Local text number → shared string number.
     pub sst: Vec<u32>,
+    /// Local rich string number → shared string number.
+    pub rich_sst: Vec<u32>,
     /// Local formula number → (stored text, dynamic).
     pub formulas: Vec<(String, bool)>,
     /// For each cell: 0 = plain formula or not a formula, 1 = shared master, 2 = shared child.
@@ -649,6 +665,12 @@ pub(crate) struct Prepared {
     pub shared: HashMap<usize, (u32, Option<Area>)>,
     pub dxf_of_conditional: Vec<u32>,
     pub table_rels: Vec<String>,
+    /// Everything the sheet part points at; tables, links and notes add to it and take their ids from it.
+    pub rels: super::features::SheetRels,
+    /// For each hyperlink, the relationship id of an external one.
+    pub link_rids: Vec<Option<String>>,
+    /// The relationship id of the notes' VML drawing.
+    pub legacy_rid: Option<String>,
 }
 
 impl Worksheet {
@@ -820,6 +842,11 @@ fn render_cell(out: &mut Vec<u8>, p: &Prepared, results: &Interner, i: usize) {
             push_u32(out, p.sst[id as usize]);
             out.extend_from_slice(b"</v></c>");
         }
+        Data::Rich(id) => {
+            out.extend_from_slice(b" t=\"s\"><v>");
+            push_u32(out, p.rich_sst[id as usize]);
+            out.extend_from_slice(b"</v></c>");
+        }
         Data::Bool(b) => {
             out.extend_from_slice(if b { b" t=\"b\"><v>1</v></c>" } else { b" t=\"b\"><v>0</v></c>" });
         }
@@ -974,6 +1001,9 @@ fn sqref(areas: &[Area]) -> String {
 pub(crate) fn render_tail(ws: &Worksheet, p: &Prepared) -> Vec<u8> {
     let mut out = Vec::with_capacity(1024);
     out.extend_from_slice(b"</sheetData>");
+    if let Some(area) = &ws.filter {
+        out.extend_from_slice(format!("<autoFilter ref=\"{}\"/>", area.name()).as_bytes());
+    }
     if !ws.merges.is_empty() {
         out.extend_from_slice(format!("<mergeCells count=\"{}\">", ws.merges.len()).as_bytes());
         for m in &ws.merges {
@@ -1059,7 +1089,11 @@ pub(crate) fn render_tail(ws: &Worksheet, p: &Prepared) -> Vec<u8> {
         }
         out.extend_from_slice(b"</dataValidations>");
     }
+    super::features::render_hyperlinks(&mut out, &ws.links, &p.link_rids);
     out.extend_from_slice(b"<pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/>");
+    if let Some(id) = &p.legacy_rid {
+        out.extend_from_slice(format!("<legacyDrawing r:id=\"{id}\"/>").as_bytes());
+    }
     if !p.table_rels.is_empty() {
         out.extend_from_slice(format!("<tableParts count=\"{}\">", p.table_rels.len()).as_bytes());
         for id in &p.table_rels {

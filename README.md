@@ -78,8 +78,9 @@ for sale in range.deserialize::<Sale>() {
   values, dates, merged cells and sheet names. Checked against calamine on 271 real workbooks
   (937,569 cells), and every value matched.
 - **Write** new workbooks: formats, tables with calculated columns, dynamic-array formulas,
-  conditional formatting, data validation, frozen panes and column widths. Big sheets are built and
-  compressed on every core.
+  conditional formatting, data validation, frozen panes and column widths, hyperlinks (web, email,
+  file, or a place in the workbook), notes, filters on a plain range, and rich text with several
+  fonts in one cell. Big sheets are built and compressed on every core.
 - **Edit** existing workbooks: `Editor` adds rows to a table or sets cells, and only rewrites the rows
   that changed. Everything else in the file (styles, pivot tables, macros, whatever Excel put there)
   is copied over byte for byte, so nothing gets lost.

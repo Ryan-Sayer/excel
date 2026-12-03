@@ -11,12 +11,14 @@
 //! # Ok::<(), excel::Error>(())
 //! ```
 
+mod features;
 mod format;
 mod sheet;
 
 use std::collections::HashMap;
 use std::path::Path;
 
+pub use features::{Hyperlink, Note};
 pub use format::{Align, BorderStyle, Color, Format, FormatId, VAlign};
 pub use sheet::{CellValue, DataValidation, Rule, Table, TableColumn, Worksheet};
 
@@ -172,34 +174,53 @@ impl Workbook {
         // 1. Each sheet: sorted cells, table cells, translated formulas.
         let mut prepared: Vec<Prepared> = Vec::new();
         for ws in &mut self.sheets {
+            ws.finish_features()?;
+            if ws.links.iter().any(|l| l.default_style) {
+                let id = self.styles.add(features::link_format());
+                for l in ws.links.iter().filter(|l| l.default_style) {
+                    ws.cells[l.cell].style = id.0;
+                }
+            }
             let (cells, roles, shared, formulas) = ws.prepare(share);
             prepared.push(Prepared {
                 cells,
                 sst: Vec::new(),
+                rich_sst: Vec::new(),
                 formulas,
                 roles,
                 shared,
                 dxf_of_conditional: Vec::new(),
                 table_rels: Vec::new(),
+                rels: features::SheetRels::default(),
+                link_rids: Vec::new(),
+                legacy_rid: None,
             });
         }
         // 2. The shared string table, in first-use order.
-        let mut sst: Vec<&str> = Vec::new();
+        let mut sst: Vec<SstItem<'_>> = Vec::new();
         let mut sst_ids: HashMap<&str, u32> = HashMap::new();
         for (ws, p) in self.sheets.iter().zip(prepared.iter_mut()) {
             let mut map = vec![u32::MAX; ws.texts.items.len()];
+            let mut rich_map = vec![u32::MAX; ws.rich.len()];
             for c in &p.cells {
-                if let Data::Text(id) = c.data
-                    && map[id as usize] == u32::MAX
-                {
-                    let text: &str = &ws.texts.items[id as usize];
-                    map[id as usize] = *sst_ids.entry(text).or_insert_with(|| {
-                        sst.push(text);
-                        sst.len() as u32 - 1
-                    });
+                match c.data {
+                    Data::Text(id) if map[id as usize] == u32::MAX => {
+                        let text: &str = &ws.texts.items[id as usize];
+                        map[id as usize] = *sst_ids.entry(text).or_insert_with(|| {
+                            sst.push(SstItem::Plain(text));
+                            sst.len() as u32 - 1
+                        });
+                    }
+                    // Rich strings are kept as they are, one entry each.
+                    Data::Rich(id) if rich_map[id as usize] == u32::MAX => {
+                        sst.push(SstItem::Rich(&ws.rich[id as usize]));
+                        rich_map[id as usize] = sst.len() as u32 - 1;
+                    }
+                    _ => {}
                 }
             }
             p.sst = map;
+            p.rich_sst = rich_map;
         }
         // 3. Differential formats: conditional formats, then table columns.
         let mut dxfs: Vec<Format> = Vec::new();
@@ -225,13 +246,12 @@ impl Workbook {
         let mut parts: Vec<NewPart> = Vec::new();
         let mut overrides: Vec<(String, &str)> = Vec::new();
         let mut table_no = 0usize;
+        let mut note_sheets = 0usize;
         let any_dynamic = prepared.iter().any(|p| p.cells.iter().any(|c| matches!(c.data, Data::Formula { dynamic: true, .. })));
         for (i, (ws, p)) in self.sheets.iter().zip(prepared.iter_mut()).enumerate() {
-            let mut rels = String::new();
-            for (k, t) in ws.tables.iter().enumerate() {
+            for t in &ws.tables {
                 table_no += 1;
-                let rid = format!("rId{}", k + 1);
-                rels.push_str(&format!("<Relationship Id=\"{rid}\" Type=\"{REL}/table\" Target=\"../tables/table{table_no}.xml\"/>"));
+                let rid = p.rels.add("table", format!("../tables/table{table_no}.xml"), false);
                 p.table_rels.push(rid);
                 parts.push(NewPart::whole(format!("xl/tables/table{table_no}.xml"), table_xml(t, table_no, &table_dxfs[table_no - 1])));
                 overrides.push((
@@ -239,8 +259,23 @@ impl Workbook {
                     "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml",
                 ));
             }
-            if !rels.is_empty() {
-                parts.push(NewPart::whole(format!("xl/worksheets/_rels/sheet{}.xml.rels", i + 1), rels_xml(&rels)));
+            for l in &ws.links {
+                let rid = l.is_external().then(|| p.rels.add("hyperlink", l.external_target().to_string(), true));
+                p.link_rids.push(rid);
+            }
+            if !ws.notes.is_empty() {
+                note_sheets += 1;
+                p.legacy_rid = Some(p.rels.add("vmlDrawing", format!("../drawings/vmlDrawing{note_sheets}.vml"), false));
+                p.rels.add("comments", format!("../comments{note_sheets}.xml"), false);
+                parts.push(NewPart::whole(format!("xl/comments{note_sheets}.xml"), features::comments_xml(&ws.notes)));
+                parts.push(NewPart::whole(format!("xl/drawings/vmlDrawing{note_sheets}.vml"), features::vml_xml(&ws.notes, i + 1)));
+                overrides.push((
+                    format!("/xl/comments{note_sheets}.xml"),
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml",
+                ));
+            }
+            if !p.rels.is_empty() {
+                parts.push(NewPart::whole(format!("xl/worksheets/_rels/sheet{}.xml.rels", i + 1), rels_xml(&p.rels.inner_xml())));
             }
             // Rows render on every core, a chunk of cells each, cut at row boundaries.
             let mut bounds = vec![0usize];
@@ -278,13 +313,22 @@ impl Workbook {
             wb.push_str(&format!("<sheet name=\"{}\" sheetId=\"{}\"{state} r:id=\"rId{}\"/>", escape(&ws.name), i + 1, i + 1));
         }
         wb.push_str("</sheets>");
-        if !self.names.is_empty() {
-            let mut names = self.names.clone();
+        let any_filter = self.sheets.iter().any(|ws| ws.filter.is_some());
+        if !self.names.is_empty() || any_filter {
+            let mut names: Vec<(String, String, Option<usize>, bool)> =
+                self.names.iter().map(|(n, f, s)| (n.clone(), f.clone(), *s, false)).collect();
+            // Excel keeps a hidden name for each sheet's filter range.
+            for (i, ws) in self.sheets.iter().enumerate() {
+                if let Some(area) = &ws.filter {
+                    names.push(("_xlnm._FilterDatabase".into(), features::filter_reference(&ws.name, area), Some(i), true));
+                }
+            }
             names.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then(a.2.cmp(&b.2)));
             wb.push_str("<definedNames>");
-            for (name, formula, sheet) in &names {
+            for (name, formula, sheet, hidden) in &names {
                 let local = sheet.map(|s| format!(" localSheetId=\"{s}\"")).unwrap_or_default();
-                wb.push_str(&format!("<definedName name=\"{}\"{local}>{}</definedName>", escape(name), escape(formula)));
+                let hide = if *hidden { " hidden=\"1\"" } else { "" };
+                wb.push_str(&format!("<definedName name=\"{}\"{local}{hide}>{}</definedName>", escape(name), escape(formula)));
             }
             wb.push_str("</definedNames>");
         }
@@ -313,11 +357,16 @@ impl Workbook {
         let mut sst_xml: Vec<u8> = Vec::new();
         if !sst.is_empty() {
             sst_xml.extend_from_slice(format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"{}\" uniqueCount=\"{}\">", sst.len(), sst.len()).as_bytes());
-            for s in &sst {
-                let pad = s.starts_with(char::is_whitespace) || s.ends_with(char::is_whitespace);
-                sst_xml.extend_from_slice(if pad { b"<si><t xml:space=\"preserve\">" } else { b"<si><t>" });
-                escape_into(&mut sst_xml, s);
-                sst_xml.extend_from_slice(b"</t></si>");
+            for item in &sst {
+                match item {
+                    SstItem::Plain(s) => {
+                        let pad = s.starts_with(char::is_whitespace) || s.ends_with(char::is_whitespace);
+                        sst_xml.extend_from_slice(if pad { b"<si><t xml:space=\"preserve\">" } else { b"<si><t>" });
+                        escape_into(&mut sst_xml, s);
+                        sst_xml.extend_from_slice(b"</t></si>");
+                    }
+                    SstItem::Rich(runs) => features::rich_si_into(&mut sst_xml, runs),
+                }
             }
             sst_xml.extend_from_slice(b"</sst>");
         }
@@ -325,6 +374,9 @@ impl Workbook {
         let mut ct = String::from(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>",
         );
+        if note_sheets > 0 {
+            ct.push_str("<Default Extension=\"vml\" ContentType=\"application/vnd.openxmlformats-officedocument.vmlDrawing\"/>");
+        }
         let mut all_overrides: Vec<(String, &str)> = vec![
             ("/docProps/app.xml".into(), "application/vnd.openxmlformats-officedocument.extended-properties+xml"),
             ("/docProps/core.xml".into(), "application/vnd.openxmlformats-package.core-properties+xml"),
@@ -380,6 +432,12 @@ impl Workbook {
         items.extend(parts.into_iter().map(Item::New));
         write_package(items, self.level)
     }
+}
+
+/// One entry of the shared string table.
+enum SstItem<'a> {
+    Plain(&'a str),
+    Rich(&'a [features::Run]),
 }
 
 fn rels_xml(inner: &str) -> Vec<u8> {
