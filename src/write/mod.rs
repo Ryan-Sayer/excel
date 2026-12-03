@@ -11,13 +11,18 @@
 //! # Ok::<(), excel::Error>(())
 //! ```
 
+mod chart;
+mod drawing;
 mod format;
+mod image;
 mod sheet;
 
 use std::collections::HashMap;
 use std::path::Path;
 
+pub use chart::{Chart, ChartKind, Grouping, Legend, Series};
 pub use format::{Align, BorderStyle, Color, Format, FormatId, VAlign};
+pub use image::{Image, ImageFormat};
 pub use sheet::{CellValue, DataValidation, Rule, Table, TableColumn, Worksheet};
 
 use crate::error::{Error, Result};
@@ -181,6 +186,7 @@ impl Workbook {
                 shared,
                 dxf_of_conditional: Vec::new(),
                 table_rels: Vec::new(),
+                drawing_rel: None,
             });
         }
         // 2. The shared string table, in first-use order.
@@ -225,13 +231,14 @@ impl Workbook {
         let mut parts: Vec<NewPart> = Vec::new();
         let mut overrides: Vec<(String, &str)> = Vec::new();
         let mut table_no = 0usize;
+        let (mut drawing_no, mut chart_no) = (0usize, 0usize);
+        let mut media = drawing::Media::default();
         let any_dynamic = prepared.iter().any(|p| p.cells.iter().any(|c| matches!(c.data, Data::Formula { dynamic: true, .. })));
         for (i, (ws, p)) in self.sheets.iter().zip(prepared.iter_mut()).enumerate() {
-            let mut rels = String::new();
-            for (k, t) in ws.tables.iter().enumerate() {
+            let mut rels = SheetRels::default();
+            for t in &ws.tables {
                 table_no += 1;
-                let rid = format!("rId{}", k + 1);
-                rels.push_str(&format!("<Relationship Id=\"{rid}\" Type=\"{REL}/table\" Target=\"../tables/table{table_no}.xml\"/>"));
+                let rid = rels.add("table", format!("../tables/table{table_no}.xml"));
                 p.table_rels.push(rid);
                 parts.push(NewPart::whole(format!("xl/tables/table{table_no}.xml"), table_xml(t, table_no, &table_dxfs[table_no - 1])));
                 overrides.push((
@@ -239,8 +246,21 @@ impl Workbook {
                     "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml",
                 ));
             }
+            if !ws.drawings.is_empty() {
+                drawing_no += 1;
+                let built = drawing::build(&ws.drawings, &mut media, &mut chart_no);
+                p.drawing_rel = Some(rels.add("drawing", format!("../drawings/drawing{drawing_no}.xml")));
+                parts.push(NewPart::whole(format!("xl/drawings/drawing{drawing_no}.xml"), built.drawing));
+                parts.push(NewPart::whole(format!("xl/drawings/_rels/drawing{drawing_no}.xml.rels"), built.rels));
+                overrides
+                    .push((format!("/xl/drawings/drawing{drawing_no}.xml"), "application/vnd.openxmlformats-officedocument.drawing+xml"));
+                for c in built.charts {
+                    overrides.push((format!("/{}", c.name), "application/vnd.openxmlformats-officedocument.drawingml.chart+xml"));
+                    parts.push(c);
+                }
+            }
             if !rels.is_empty() {
-                parts.push(NewPart::whole(format!("xl/worksheets/_rels/sheet{}.xml.rels", i + 1), rels_xml(&rels)));
+                parts.push(NewPart::whole(format!("xl/worksheets/_rels/sheet{}.xml.rels", i + 1), rels.xml()));
             }
             // Rows render on every core, a chunk of cells each, cut at row boundaries.
             let mut bounds = vec![0usize];
@@ -325,6 +345,9 @@ impl Workbook {
         let mut ct = String::from(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>",
         );
+        for (ext, kind) in &media.extensions {
+            ct.push_str(&format!("<Default Extension=\"{ext}\" ContentType=\"{kind}\"/>"));
+        }
         let mut all_overrides: Vec<(String, &str)> = vec![
             ("/docProps/app.xml".into(), "application/vnd.openxmlformats-officedocument.extended-properties+xml"),
             ("/docProps/core.xml".into(), "application/vnd.openxmlformats-package.core-properties+xml"),
@@ -378,7 +401,33 @@ impl Workbook {
             items.push(Item::New(NewPart::whole("xl/metadata.xml", METADATA.as_bytes().to_vec())));
         }
         items.extend(parts.into_iter().map(Item::New));
+        items.extend(media.parts().map(Item::New));
         write_package(items, self.level)
+    }
+}
+
+/// The relationships of one sheet part: tables, its drawing, and whatever else the sheet points at.
+/// `add` hands back the `rIdN` the sheet XML refers to.
+#[derive(Default)]
+struct SheetRels(Vec<(&'static str, String)>);
+
+impl SheetRels {
+    /// A relationship of the given type (the last word of its URL, such as `table`) to a part.
+    fn add(&mut self, kind: &'static str, target: String) -> String {
+        self.0.push((kind, target));
+        format!("rId{}", self.0.len())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn xml(&self) -> Vec<u8> {
+        let mut inner = String::new();
+        for (i, (kind, target)) in self.0.iter().enumerate() {
+            inner.push_str(&format!("<Relationship Id=\"rId{}\" Type=\"{REL}/{kind}\" Target=\"{}\"/>", i + 1, escape(target)));
+        }
+        rels_xml(&inner)
     }
 }
 

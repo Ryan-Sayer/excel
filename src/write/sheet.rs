@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 
+use super::chart::Chart;
+use super::drawing::Placed;
 use super::format::{Format, FormatId};
+use super::image::Image;
 use crate::cell::{Area, MAX_COL, MAX_ROW, push_cell_name, push_u32};
 use crate::cell_error::CellError;
 use crate::error::{Error, Result};
@@ -337,6 +340,7 @@ pub struct Worksheet {
     pub(crate) validations: Vec<DataValidation>,
     pub(crate) merges: Vec<Area>,
     pub(crate) gridlines: bool,
+    pub(crate) drawings: Vec<Placed>,
 }
 
 fn check(row: u32, col: u16) -> Result<()> {
@@ -365,6 +369,7 @@ impl Worksheet {
             validations: Vec::new(),
             merges: Vec::new(),
             gridlines: true,
+            drawings: Vec::new(),
         }
     }
 
@@ -605,6 +610,22 @@ impl Worksheet {
         self.validations.push(validation);
         self
     }
+
+    /// Puts a picture on the sheet with its top left corner at a cell (zero-based row and column).
+    /// Pictures and charts on one sheet share the sheet's drawing.
+    pub fn insert_image(&mut self, row: u32, col: u16, image: Image) -> &mut Self {
+        self.drawings.push(Placed::Image { row, col, image });
+        self
+    }
+
+    /// Puts a chart on the sheet with its top left corner at a cell. Fails if the chart has no
+    /// series or a range is not a range.
+    pub fn insert_chart(&mut self, row: u32, col: u16, mut chart: Chart) -> Result<&mut Self> {
+        check(row, col)?;
+        chart.resolve(&self.name)?;
+        self.drawings.push(Placed::Chart { row, col, chart });
+        Ok(self)
+    }
 }
 
 fn overlaps(a: &Area, b: &Area) -> bool {
@@ -649,6 +670,8 @@ pub(crate) struct Prepared {
     pub shared: HashMap<usize, (u32, Option<Area>)>,
     pub dxf_of_conditional: Vec<u32>,
     pub table_rels: Vec<String>,
+    /// The relationship id of the sheet's drawing, when it has pictures or charts.
+    pub drawing_rel: Option<String>,
 }
 
 impl Worksheet {
@@ -1060,6 +1083,9 @@ pub(crate) fn render_tail(ws: &Worksheet, p: &Prepared) -> Vec<u8> {
         out.extend_from_slice(b"</dataValidations>");
     }
     out.extend_from_slice(b"<pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/>");
+    if let Some(id) = &p.drawing_rel {
+        out.extend_from_slice(format!("<drawing r:id=\"{id}\"/>").as_bytes());
+    }
     if !p.table_rels.is_empty() {
         out.extend_from_slice(format!("<tableParts count=\"{}\">", p.table_rels.len()).as_bytes());
         for id in &p.table_rels {
