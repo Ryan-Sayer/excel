@@ -380,12 +380,12 @@ impl RowIndex {
             let mut r = Reader::new(&body[s..=tag_end.min(body.len() - 1)]);
             let number = match r.next() {
                 Event::Start(t) | Event::Empty(t) => {
-                    t.attr(b"r").and_then(|v| std::str::from_utf8(v).ok()?.parse::<u32>().ok()).map(|n| n - 1)
+                    t.attr(b"r").and_then(|v| std::str::from_utf8(v).ok()?.parse::<u32>().ok()).and_then(|n| n.checked_sub(1))
                 }
                 _ => None,
             }
             .unwrap_or(next);
-            next = number + 1;
+            next = number.saturating_add(1);
             rows.push(RowSpan { number, start: data_start + s, end: data_start + end });
         }
         Ok(RowIndex { data_start, data_end, rows, row_open, self_closing: false })

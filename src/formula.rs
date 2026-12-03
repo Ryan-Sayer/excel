@@ -396,7 +396,9 @@ pub fn to_file(formula: &str, table: Option<&str>) -> Translated {
     let mut i = 0;
     while i < tokens.len() {
         if tokens[i].kind == Kind::Bracket && tokens[i].text.starts_with("[@") {
-            let inner = &tokens[i].text[2..tokens[i].text.len() - 1];
+            // A formula cut off after `[@` has no closing bracket to drop.
+            let inner = &tokens[i].text[2..];
+            let inner = inner.strip_suffix(']').unwrap_or(inner);
             let spelled = if inner.is_empty() {
                 "[#This Row]".to_string()
             } else if inner.starts_with('[') {
