@@ -56,6 +56,9 @@ fn data_kind(d: &Data) -> &'static str {
     }
 }
 
+/// Each worksheet's name and its filled cells as (row, column, kind:text).
+type Fingerprint = Vec<(String, Vec<(u32, u16, String)>)>;
+
 #[derive(Default)]
 struct Totals {
     files: usize,
@@ -123,7 +126,7 @@ fn main() {
 
         // excel
         let start = Instant::now();
-        let read = catch_unwind(AssertUnwindSafe(|| -> excel::Result<Vec<(String, Vec<(u32, u16, String)>)>> {
+        let read = catch_unwind(AssertUnwindSafe(|| -> excel::Result<Fingerprint> {
             let book = Workbook::from_bytes(bytes.clone())?;
             let mut sheets = Vec::new();
             for s in book.sheets().iter().filter(|s| s.is_worksheet()) {
