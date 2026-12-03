@@ -16,6 +16,7 @@ pub mod date;
 pub mod de;
 mod edit;
 mod error;
+mod escape;
 pub mod formula;
 mod package;
 mod read;

@@ -3,7 +3,7 @@
 use super::format::Color;
 use crate::cell::parse_cell_bytes;
 use crate::error::{Error, Result};
-use crate::xml::escape;
+use crate::escape::escape;
 
 /// The kind of chart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -28,7 +28,7 @@ pub use image::{Image, ImageFormat};
 pub use sheet::{CellValue, DataValidation, Rule, Table, TableColumn, Worksheet};
 
 use crate::error::{Error, Result};
-use crate::xml::{escape, escape_into};
+use crate::escape::{escape, escape_into};
 use crate::zip::{Item, NewPart, par_map, write_package};
 use sheet::{Data, Prepared, render_head, render_rows, render_tail};
 
@@ -47,6 +47,7 @@ pub struct Workbook {
     active: usize,
     level: u32,
     share_formulas: bool,
+    written: bool,
 }
 
 impl Default for Workbook {
@@ -78,13 +79,15 @@ impl Workbook {
             active: 0,
             level: 6,
             share_formulas: true,
+            written: false,
         }
     }
 
     /// Adds a worksheet at the end.
     pub fn add_sheet(&mut self, name: &str) -> Result<SheetId> {
         if name.is_empty()
-            || name.chars().count() > 31
+            || name.encode_utf16().count() > 31
+            || name.chars().any(char::is_control)
             || name.contains(['[', ']', ':', '*', '?', '/', '\\'])
             || name.starts_with('\'')
             || name.ends_with('\'')
@@ -163,6 +166,21 @@ impl Workbook {
         self
     }
 
+    /// What Excel would repair the file for, found before anything is written.
+    fn check(&self) -> Result<()> {
+        if !self.sheets.is_empty() && self.sheets.iter().all(|s| s.hidden) {
+            return Err(Error::Invalid("every sheet is hidden; Excel needs one that shows".into()));
+        }
+        // Table names are workbook-wide and not case sensitive.
+        let mut tables = std::collections::HashSet::new();
+        for t in self.sheets.iter().flat_map(|s| &s.tables) {
+            if !tables.insert(t.name.to_lowercase()) {
+                return Err(Error::Invalid(format!("there is more than one table called {:?}", t.name)));
+            }
+        }
+        self.styles.check()
+    }
+
     /// Writes the workbook to a file.
     pub fn save(&mut self, path: impl AsRef<Path>) -> Result<()> {
         let bytes = self.to_bytes()?;
@@ -176,10 +194,18 @@ impl Workbook {
             self.add_sheet("Sheet1")?;
         }
         let share = self.share_formulas;
+        // Writing hands the cells over to the file, so a second write would come out empty.
+        if self.written {
+            return Err(Error::Unsupported("this workbook has already been written; build another to write again".into()));
+        }
+        self.check()?;
+        for ws in &mut self.sheets {
+            ws.finish_features()?;
+        }
+        self.written = true;
         // 1. Each sheet: sorted cells, table cells, translated formulas.
         let mut prepared: Vec<Prepared> = Vec::new();
         for ws in &mut self.sheets {
-            ws.finish_features()?;
             if ws.links.iter().any(|l| l.default_style) {
                 let id = self.styles.add(features::link_format());
                 for l in ws.links.iter().filter(|l| l.default_style) {
@@ -187,7 +213,10 @@ impl Workbook {
                 }
             }
             let (cells, roles, shared, formulas) = ws.prepare(share);
+            let mut empty_rows: Vec<u32> = ws.rows.keys().copied().filter(|r| cells.binary_search_by(|c| c.row.cmp(r)).is_err()).collect();
+            empty_rows.sort_unstable();
             prepared.push(Prepared {
+                empty_rows,
                 cells,
                 sst: Vec::new(),
                 rich_sst: Vec::new(),
@@ -253,6 +282,7 @@ impl Workbook {
         let mut overrides: Vec<(String, &str)> = Vec::new();
         let mut table_no = 0usize;
         let mut note_sheets = 0usize;
+        let mut next_block = 1usize;
         let (mut drawing_no, mut chart_no) = (0usize, 0usize);
         let mut media = drawing::Media::default();
         let any_dynamic = prepared.iter().any(|p| p.cells.iter().any(|c| matches!(c.data, Data::Formula { dynamic: true, .. })));
@@ -276,7 +306,8 @@ impl Workbook {
                 p.legacy_rid = Some(p.rels.add("vmlDrawing", format!("../drawings/vmlDrawing{note_sheets}.vml"), false));
                 p.rels.add("comments", format!("../comments{note_sheets}.xml"), false);
                 parts.push(NewPart::whole(format!("xl/comments{note_sheets}.xml"), features::comments_xml(&ws.notes)));
-                parts.push(NewPart::whole(format!("xl/drawings/vmlDrawing{note_sheets}.vml"), features::vml_xml(&ws.notes, i + 1)));
+                parts.push(NewPart::whole(format!("xl/drawings/vmlDrawing{note_sheets}.vml"), features::vml_xml(&ws.notes, next_block)));
+                next_block += features::vml_blocks(&ws.notes);
                 overrides.push((
                     format!("/xl/comments{note_sheets}.xml"),
                     "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml",
@@ -313,7 +344,15 @@ impl Workbook {
             }
             bounds.push(p.cells.len());
             let p_ref: &Prepared = p;
-            let chunks = par_map(bounds.len() - 1, |k| render_rows(p_ref, &ws.results, &ws.rows, bounds[k]..bounds[k + 1]));
+            let last = bounds.len() - 2;
+            let chunks = par_map(bounds.len() - 1, |k| {
+                // The empty rows that belong between this chunk's first row and the next chunk's.
+                let from = if k == 0 || p_ref.cells.is_empty() { 0 } else { p_ref.cells[bounds[k]].row };
+                let to = if k == last { u32::MAX } else { p_ref.cells[bounds[k + 1]].row };
+                let empty = &p_ref.empty_rows;
+                let (a, b) = (empty.partition_point(|&r| r < from), empty.partition_point(|&r| r < to));
+                render_rows(p_ref, &ws.results, &ws.rows, bounds[k]..bounds[k + 1], &empty[a..b])
+            });
             let mut all = vec![render_head(ws, p, i == self.active)];
             all.extend(chunks);
             all.push(render_tail(ws, p));
@@ -331,7 +370,12 @@ impl Workbook {
         wb.push_str(&format!("<bookViews><workbookView xWindow=\"240\" yWindow=\"15\" windowWidth=\"16095\" windowHeight=\"9660\" activeTab=\"{}\"/></bookViews><sheets>", self.active));
         for (i, ws) in self.sheets.iter().enumerate() {
             let state = if ws.hidden { " state=\"hidden\"" } else { "" };
-            wb.push_str(&format!("<sheet name=\"{}\" sheetId=\"{}\"{state} r:id=\"rId{}\"/>", escape(&ws.name), i + 1, i + 1));
+            wb.push_str(&format!(
+                "<sheet name=\"{}\" sheetId=\"{}\"{state} r:id=\"rId{}\"/>",
+                crate::escape::escape_attr(&ws.name),
+                i + 1,
+                i + 1
+            ));
         }
         wb.push_str("</sheets>");
         let any_filter = self.sheets.iter().any(|ws| ws.filter.is_some());
@@ -349,7 +393,11 @@ impl Workbook {
             for (name, formula, sheet, hidden) in &names {
                 let local = sheet.map(|s| format!(" localSheetId=\"{s}\"")).unwrap_or_default();
                 let hide = if *hidden { " hidden=\"1\"" } else { "" };
-                wb.push_str(&format!("<definedName name=\"{}\"{local}{hide}>{}</definedName>", escape(name), escape(formula)));
+                wb.push_str(&format!(
+                    "<definedName name=\"{}\"{local}{hide}>{}</definedName>",
+                    crate::escape::escape_attr(name),
+                    escape(formula)
+                ));
             }
             wb.push_str("</definedNames>");
         }
@@ -500,9 +548,10 @@ fn table_xml(t: &Table, id: usize, dxfs: &[Option<u32>]) -> Vec<u8> {
     x.into_bytes()
 }
 
-/// Table column names are stored as shown, except that a line break is written `_x000a_`.
+/// Table column names are stored as shown, except that every control character (a line break, a tab,
+/// a carriage return) is written `_xHHHH_`, as is a literal `_xHHHH_`.
 fn table_header_name(header: &str) -> String {
-    header.replace('\n', "_x000a_")
+    crate::escape::escape_strict(header)
 }
 
 fn now_w3c() -> String {
