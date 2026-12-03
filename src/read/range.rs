@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use super::rows::{RowParser, Rows, Slot, split_rows};
 use super::{Value, Workbook};
 use crate::cell::Area;
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// A rectangle of cells held in memory: 16 bytes a cell, text shared with the workbook.
 pub struct Range<'wb> {
@@ -96,7 +96,7 @@ impl<'wb> Range<'wb> {
                 chunk.formulas.push(cell.formula.map(Box::from));
             }
         }
-        Ok(Self::assemble(workbook, vec![chunk], clip))
+        Self::assemble(workbook, vec![chunk], clip)
     }
 
     fn read_parallel(mut rows: Rows<'wb>, clip: Option<Area>, threads: usize) -> Result<Option<Self>> {
@@ -149,10 +149,10 @@ impl<'wb> Range<'wb> {
             }
             out.push(c);
         }
-        Ok(Some(Self::assemble(workbook, out, clip)))
+        Self::assemble(workbook, out, clip).map(Some)
     }
 
-    fn assemble(workbook: &'wb Workbook, chunks: Vec<Chunk>, clip: Option<Area>) -> Self {
+    fn assemble(workbook: &'wb Workbook, chunks: Vec<Chunk>, clip: Option<Area>) -> Result<Self> {
         let area = match clip {
             Some(a) => Some(a),
             None => {
@@ -170,6 +170,16 @@ impl<'wb> Range<'wb> {
             }
         };
         let n = area.map_or(0, |a| a.height() as usize * a.width() as usize);
+        // A grid holds every cell in its area, so a few cells far apart (a stray value in XFD1048576)
+        // would ask for billions. Refuse that rather than abort; `rows` streams such a sheet fine.
+        let found: usize = chunks.iter().map(|c| c.cells.len()).sum();
+        if n > 1 << 26 && n / 64 > found {
+            return Err(Error::Unsupported(format!(
+                "the sheet's area ({} rows by {} columns) is too sparse to hold as a grid; read it with `rows` or `range_in` instead",
+                area.map_or(0, |a| a.height()),
+                area.map_or(0, |a| a.width())
+            )));
+        }
         let with_formulas = chunks.iter().any(|c| c.formulas.iter().any(Option::is_some));
         let total_text: usize = chunks.iter().map(|c| c.text.len()).sum();
         let mut range = Range {
@@ -197,7 +207,7 @@ impl<'wb> Range<'wb> {
                 }
             }
         }
-        range
+        Ok(range)
     }
 
     fn index(&self, row: u32, col: u16) -> Option<usize> {

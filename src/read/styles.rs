@@ -1,6 +1,7 @@
 //! Just the part of the style sheet a reader needs: which cell styles show a number as a date.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::error::Result;
 use crate::xml::{Event, Reader, local};
@@ -9,8 +10,8 @@ use crate::xml::{Event, Reader, local};
 pub(crate) struct Styles {
     /// For each cell style (`s` on a cell), whether it formats the number as a date or time.
     pub is_date: Vec<bool>,
-    /// For each cell style, its number format code.
-    pub formats: Vec<String>,
+    /// For each cell style, its number format code. Styles using one format share its text.
+    pub formats: Vec<Arc<str>>,
 }
 
 /// Excel's built-in number formats that are dates or times.
@@ -135,11 +136,16 @@ impl Styles {
     /// The styles, from the custom number formats and each cell style's format number.
     pub fn from_formats(custom: &HashMap<u32, String>, xf_formats: Vec<u32>) -> Self {
         let mut styles = Styles::default();
+        // Many styles share a format, and a format code can be long: keep each one once.
+        let mut seen: HashMap<u32, (Arc<str>, bool)> = HashMap::new();
         for id in xf_formats {
-            let (code, date) = match custom.get(&id) {
-                Some(code) => (code.clone(), code_is_date(code)),
-                None => (builtin_code(id).to_string(), builtin_is_date(id)),
-            };
+            let (code, date) = seen
+                .entry(id)
+                .or_insert_with(|| match custom.get(&id) {
+                    Some(code) => (Arc::from(code.as_str()), code_is_date(code)),
+                    None => (Arc::from(builtin_code(id)), builtin_is_date(id)),
+                })
+                .clone();
             styles.is_date.push(date);
             styles.formats.push(code);
         }
@@ -154,6 +160,15 @@ impl Styles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn styles_sharing_a_format_share_its_text() {
+        // calamine#782: a long format code used by thousands of styles was copied for each.
+        let custom = HashMap::from([(164, "0.00".repeat(10_000))]);
+        let styles = Styles::from_formats(&custom, vec![164; 5_000]);
+        assert!(styles.formats.windows(2).all(|w| Arc::ptr_eq(&w[0], &w[1])));
+        assert_eq!(styles.formats[4_999].len(), 40_000);
+    }
 
     #[test]
     fn date_codes() {

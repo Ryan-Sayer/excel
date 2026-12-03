@@ -94,6 +94,12 @@ impl Archive {
             let mut header_offset = u32_at(&data, at + 42)? as u64;
             let name_bytes = data.get(at + 46..at + 46 + name_len).ok_or_else(|| Error::Zip("cut short".into()))?;
             let name = String::from_utf8_lossy(name_bytes).replace('\\', "/");
+            // Some writers add a leading `/` or `./` to part names.
+            let mut name = name.as_str();
+            while let Some(rest) = name.strip_prefix('/').or_else(|| name.strip_prefix("./")) {
+                name = rest;
+            }
+            let name = name.to_string();
             // ZIP64: the real sizes and offset sit in an extra field, in this order, for each one that overflowed.
             let mut extra = at + 46 + name_len;
             let extra_end = extra + extra_len;
@@ -153,6 +159,18 @@ impl Archive {
         self.read_entry(entry)
     }
 
+    /// A part of XML as UTF-8: parts saved as UTF-16 (with a byte order mark, which the package
+    /// format allows) are converted, a UTF-8 mark is dropped.
+    pub fn read_xml(&self, name: &str) -> Result<Vec<u8>> {
+        let bytes = self.read(name)?;
+        Ok(match bytes.as_slice() {
+            [0xFF, 0xFE, rest @ ..] => utf16_to_utf8(rest, u16::from_le_bytes),
+            [0xFE, 0xFF, rest @ ..] => utf16_to_utf8(rest, u16::from_be_bytes),
+            [0xEF, 0xBB, 0xBF, rest @ ..] => rest.to_vec(),
+            _ => bytes,
+        })
+    }
+
     pub fn read_entry(&self, entry: &Entry) -> Result<Vec<u8>> {
         let raw = self.raw(entry)?;
         match entry.method {
@@ -193,6 +211,11 @@ impl Archive {
             m => Err(Error::Zip(format!("{}: compression method {m} is not supported", entry.name))),
         }
     }
+}
+
+fn utf16_to_utf8(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> Vec<u8> {
+    let units = bytes.as_chunks::<2>().0.iter().map(|c| unit(*c));
+    char::decode_utf16(units).map(|c| c.unwrap_or('\u{FFFD}')).collect::<String>().into_bytes()
 }
 
 /// A part being inflated as it is read.

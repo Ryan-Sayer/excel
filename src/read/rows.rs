@@ -182,7 +182,7 @@ impl<'s> RowParser<'s> {
                 self.next_row
             }
         };
-        self.next_row = index + 1;
+        self.next_row = index.saturating_add(1);
         if row_tag.last() == Some(&b'/') {
             return Ok(index);
         }
@@ -242,8 +242,15 @@ impl<'s> RowParser<'s> {
                     match name {
                         b"v" if !self_closing => {
                             let s = gt + 1;
-                            let e = s + memchr(b'<', &b[s..]).ok_or_else(bad)?;
-                            value_raw = Some(&b[s..e]);
+                            let mut e = s + memchr(b'<', &b[s..]).ok_or_else(bad)?;
+                            let mut v = &b[s..e];
+                            if e == s && b[e..].starts_with(b"<![CDATA[") {
+                                let from = e + 9;
+                                let end = from + memmem::find(&b[from..], b"]]>").ok_or_else(bad)?;
+                                v = &b[from..end];
+                                e = end + 3;
+                            }
+                            value_raw = Some(v);
                             pos = e + memchr(b'>', &b[e..]).ok_or_else(bad)? + 1;
                         }
                         b"f" if !self.want_formulas => {
@@ -284,9 +291,11 @@ impl<'s> RowParser<'s> {
                         Some(v) => self.keep_text(&unescape_ooxml(unescape(v))),
                         None => Slot::Empty,
                     },
-                    b"inlineStr" => match inline.take() {
-                        Some(s) => self.keep_text(&s),
-                        None => Slot::Empty,
+                    b"inlineStr" => match (inline.take(), value_raw) {
+                        (Some(s), _) => self.keep_text(&s),
+                        // Some writers put the text in a `<v>` instead of an `<is>`.
+                        (None, Some(v)) => self.keep_text(&unescape_ooxml(unescape(v))),
+                        (None, None) => Slot::Empty,
                     },
                     b"b" => value_raw
                         .map_or(Slot::Empty, |v| Slot::Bool(v.trim_ascii() == b"1" || v.trim_ascii().eq_ignore_ascii_case(b"true"))),

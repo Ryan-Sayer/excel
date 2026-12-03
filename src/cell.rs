@@ -99,6 +99,9 @@ pub(crate) fn parse_col_prefix(b: &[u8]) -> Option<u16> {
         }
         col = col * 26 + (c.to_ascii_uppercase() - b'A' + 1) as u32;
         n += 1;
+        if n > 3 {
+            return None;
+        }
     }
     (n > 0 && n <= 3 && col >= 1).then(|| (col - 1) as u16)
 }
@@ -146,7 +149,7 @@ impl Area {
 
     /// The number of rows.
     pub fn height(&self) -> u32 {
-        self.last_row - self.first_row + 1
+        (self.last_row - self.first_row).saturating_add(1)
     }
 
     /// The number of columns.
