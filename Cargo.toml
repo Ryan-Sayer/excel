@@ -12,6 +12,13 @@ categories = ["parser-implementations", "encoding"]
 exclude = ["tests/private/*", "fuzz/"]
 
 [dependencies]
+aes = { version = "0.9.2", optional = true }
+cbc = { version = "0.2.1", optional = true }
+hmac = { version = "0.13.0", optional = true }
+md-5 = { version = "0.11.0", optional = true }
+rc4 = { version = "0.2.0", optional = true }
+sha1 = { version = "0.11.0", optional = true }
+sha2 = { version = "0.11.3", optional = true }
 chrono = { version = "0.4.41", default-features = false, optional = true }
 crc32fast = "1.5.0"
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
@@ -24,6 +31,10 @@ calamine = "0.38.0"
 serde = { version = "1.0.219", features = ["derive"] }
 
 [features]
+default = ["encryption"]
+# Open password-protected workbooks (`Workbook::open_with_password`, `decrypt`). Pulls in the RustCrypto
+# AES, SHA, MD5, HMAC and RC4 crates; turn it off with `default-features = false` to leave them out.
+encryption = ["dep:aes", "dep:cbc", "dep:hmac", "dep:md-5", "dep:rc4", "dep:sha1", "dep:sha2"]
 # Turn rows into your own types with serde: `Range::deserialize`, `Row::deserialize`.
 serde = ["dep:serde"]
 # `Value::as_datetime` and friends, giving chrono types.
@@ -38,6 +49,10 @@ missing_docs = "warn"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# The password hashing runs 100,000 rounds per try; unoptimised hash code makes the encryption tests crawl.
+[profile.dev.package."*"]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

@@ -11,6 +11,8 @@
 
 pub mod cell;
 mod cell_error;
+#[cfg(feature = "encryption")]
+mod crypto;
 pub mod date;
 #[cfg(feature = "serde")]
 pub mod de;
@@ -27,6 +29,8 @@ mod zip;
 
 pub use cell::Area;
 pub use cell_error::{CellError, ParseCellErrorError};
+#[cfg(feature = "encryption")]
+pub use crypto::decrypt;
 pub use edit::{Editor, NewValue, TableAppend};
 pub use error::{Error, Result};
 pub use package::{DefinedName, SheetInfo, SheetKind, Visibility};

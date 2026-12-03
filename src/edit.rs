@@ -123,6 +123,35 @@ impl Editor {
 
     /// Edits a workbook held in memory.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        Self::from_bytes_inner(bytes, None)
+    }
+
+    /// Opens a password-protected `.xlsx` or `.xlsm` for editing. A workbook with no password opens as
+    /// it would with [`Editor::open`].
+    ///
+    /// **The edited workbook is saved without a password.** Writing encrypted files is not supported,
+    /// so [`Editor::save`] and [`Editor::to_bytes`] give a plain workbook and the original stays
+    /// locked on disk. Protect the result again yourself if it must stay private.
+    #[cfg(feature = "encryption")]
+    pub fn open_with_password(path: impl AsRef<Path>, password: &str) -> Result<Self> {
+        Self::from_bytes_with_password(std::fs::read(path)?, password)
+    }
+
+    /// Edits a password-protected workbook held in memory. The result is saved without a password; see
+    /// [`Editor::open_with_password`].
+    #[cfg(feature = "encryption")]
+    pub fn from_bytes_with_password(bytes: Vec<u8>, password: &str) -> Result<Self> {
+        Self::from_bytes_inner(bytes, Some(password))
+    }
+
+    fn from_bytes_inner(bytes: Vec<u8>, password: Option<&str>) -> Result<Self> {
+        #[cfg(not(feature = "encryption"))]
+        let _ = password;
+        #[cfg(feature = "encryption")]
+        let bytes = match crate::xls::cfb::Compound::open(&bytes) {
+            Ok(cf) if crate::crypto::is_encrypted_package(&cf) => crate::crypto::open_package(&cf, password)?,
+            _ => bytes,
+        };
         if crate::xls::is_compound(&bytes) && !crate::xls::is_encrypted_package(&bytes) {
             return Err(Error::Unsupported("an Excel 97–2003 workbook (.xls) can be read but not edited; save it as .xlsx".into()));
         }

@@ -41,9 +41,14 @@ pub enum Error {
     /// A value given to the writer breaks one of Excel's rules (sheet names, cell limits and so on).
     #[error("{0}")]
     Invalid(String),
-    /// The file is an encrypted (password-protected) workbook, which is not a ZIP package.
+    /// The workbook is password protected and no password was given (Excel's own default password,
+    /// which opens "read-only recommended" files, did not work either). Open it with
+    /// [`Workbook::open_with_password`](crate::Workbook) (the `encryption` feature).
     #[error("the workbook is password protected")]
     Encrypted,
+    /// The password given does not open the workbook.
+    #[error("the password is wrong")]
+    WrongPassword,
     /// A row couldn't be turned into the type asked for (the `serde` feature).
     #[error("row {row}: {message}")]
     Deserialize {

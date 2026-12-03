@@ -187,18 +187,44 @@ impl Workbook {
 
     /// Reads a workbook already in memory.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
-        if crate::xls::is_compound(&bytes) {
-            let book = crate::xls::read(&bytes)?;
-            return Ok(Workbook {
-                archive: Archive::empty(),
-                sheets: book.sheets,
-                names: Vec::new(),
-                date1904: book.date1904,
-                strings: book.strings,
-                styles: book.styles,
-                xls: Some(book.data),
-            });
-        }
+        Self::from_bytes_inner(bytes, None)
+    }
+
+    /// Opens a password-protected `.xlsx`, `.xlsm` or `.xls` file. A workbook with no password opens
+    /// as it would with [`Workbook::open`]. The password is wrong: [`Error::WrongPassword`].
+    ///
+    /// Reading only: nothing is written back, and the file stays encrypted on disk.
+    #[cfg(feature = "encryption")]
+    pub fn open_with_password(path: impl AsRef<Path>, password: &str) -> Result<Self> {
+        Self::from_bytes_with_password(std::fs::read(path)?, password)
+    }
+
+    /// Reads a password-protected workbook already in memory; see [`Workbook::open_with_password`].
+    #[cfg(feature = "encryption")]
+    pub fn from_bytes_with_password(bytes: Vec<u8>, password: &str) -> Result<Self> {
+        Self::from_bytes_inner(bytes, Some(password))
+    }
+
+    fn from_bytes_inner(bytes: Vec<u8>, password: Option<&str>) -> Result<Self> {
+        let bytes = if crate::xls::is_compound(&bytes) {
+            match crate::xls::open(&bytes, password)? {
+                crate::xls::Opened::Book(book) => {
+                    return Ok(Workbook {
+                        archive: Archive::empty(),
+                        sheets: book.sheets,
+                        names: Vec::new(),
+                        date1904: book.date1904,
+                        strings: book.strings,
+                        styles: book.styles,
+                        xls: Some(book.data),
+                    });
+                }
+                // A password-protected .xlsx: read the zip inside it as usual.
+                crate::xls::Opened::Package(zip) => zip,
+            }
+        } else {
+            bytes
+        };
         if !bytes.starts_with(b"PK") {
             if crate::xls::xml2003::is_xml_spreadsheet(&bytes) {
                 let book = crate::xls::xml2003::read(&bytes)?;

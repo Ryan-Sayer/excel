@@ -4,7 +4,7 @@
 //! megabytes), and its rows are then handed out through the same [`Rows`](crate::Rows) and
 //! [`Range`](crate::Range) as an `.xlsx`.
 
-mod cfb;
+pub(crate) mod cfb;
 pub(crate) mod xml2003;
 
 use std::collections::HashMap;
@@ -70,18 +70,38 @@ pub(crate) fn is_encrypted_package(bytes: &[u8]) -> bool {
     cfb::Compound::open(bytes).ok().and_then(|cf| cf.root_stream("EncryptedPackage").ok().flatten()).is_some()
 }
 
-/// Reads a whole `.xls`.
-pub(crate) fn read(bytes: &[u8]) -> Result<XlsBook> {
+/// What a compound file turned out to hold.
+pub(crate) enum Opened {
+    /// An `.xls` workbook.
+    Book(XlsBook),
+    /// A password-protected `.xlsx`, decrypted to its zip package.
+    #[cfg_attr(not(feature = "encryption"), allow(dead_code))]
+    Package(Vec<u8>),
+}
+
+/// Reads a whole `.xls`, or takes the zip package out of a password-protected `.xlsx`. With the
+/// `encryption` feature, a locked file is opened with `password` (and Excel's default password);
+/// without it, a locked file is [`Error::Encrypted`].
+pub(crate) fn open(bytes: &[u8], password: Option<&str>) -> Result<Opened> {
+    #[cfg(not(feature = "encryption"))]
+    let _ = password;
     let cf = cfb::Compound::open(bytes)?;
     let stream = match cf.root_stream("Workbook")? {
         Some(s) => s,
+        #[cfg(feature = "encryption")]
+        None if crate::crypto::is_encrypted_package(&cf) => return crate::crypto::open_package(&cf, password).map(Opened::Package),
+        #[cfg(not(feature = "encryption"))]
         None if cf.root_stream("EncryptedPackage")?.is_some() => return Err(Error::Encrypted),
         None if cf.root_stream("Book")?.is_some() => {
             return Err(Error::Unsupported("Excel 5.0/95 workbooks (BIFF5) are not supported; save it as .xlsx".into()));
         }
         None => return Err(bad("there is no Workbook stream")),
     };
-    parse(&stream)
+    match parse(&stream) {
+        #[cfg(feature = "encryption")]
+        Err(Error::Encrypted) => parse(&crate::crypto::open_stream(&stream, password)?).map(Opened::Book),
+        other => other.map(Opened::Book),
+    }
 }
 
 /// One record, with the CONTINUE records that carry on from it.
