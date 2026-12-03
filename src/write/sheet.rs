@@ -66,20 +66,38 @@ pub(crate) struct CellRec {
     pub data: Data,
 }
 
-/// A value to write into a cell.
+/// A value to write into a cell with [`Worksheet::write`]. Numbers, text, booleans and `Option` of
+/// them convert into it, so you rarely name it; build `Date`, `Error` and `Blank` by name.
+///
+/// ```
+/// use excel::write::{CellValue, Workbook};
+/// use excel::CellError;
+///
+/// let mut book = Workbook::new();
+/// let id = book.add_sheet("Values")?;
+/// let sheet = book.sheet(id);
+/// sheet.write(0, 0, "text", None)?; // &str
+/// sheet.write(1, 0, 12.5, None)?; // f64 (i32, i64 and u32 work too)
+/// sheet.write(2, 0, true, None)?; // bool
+/// sheet.write(3, 0, CellValue::Date(excel::date::serial(2026, 11, 1)), None)?;
+/// sheet.write(4, 0, CellValue::Error(CellError::NotAvailable), None)?;
+/// sheet.write(5, 0, None::<f64>, None)?; // None is blank
+/// # Ok::<(), excel::Error>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CellValue<'a> {
-    /// A number.
+    /// A number. NaN and infinity are refused: Excel cannot store them.
     Number(f64),
-    /// Text.
+    /// Text, up to 32,767 characters. Empty text is written as a blank cell.
     Text(&'a str),
     /// TRUE or FALSE.
     Bool(bool),
-    /// A date or time as an Excel serial number (see [`crate::date::serial`]); give the cell a date format.
+    /// A date or time as an Excel serial number (see [`crate::date::serial`]); give the cell a date
+    /// format, or it shows as a number. It is stored exactly as a `Number` is.
     Date(f64),
-    /// An error such as `#N/A`.
+    /// An error such as `#N/A`, as the cell's value (or as a formula's cached result).
     Error(CellError),
-    /// Nothing, but the cell keeps its format.
+    /// Nothing, but the cell keeps its format. Also what `None` converts to.
     Blank,
 }
 
@@ -140,7 +158,32 @@ pub(crate) struct RowInfo {
     pub style: Option<u32>,
 }
 
-/// A table on a sheet (Insert › Table).
+/// A table to put on a sheet (Insert › Table), added with [`Worksheet::add_table`]: a named block
+/// with a heading row, filter buttons, banded rows and optional calculated columns.
+///
+/// This describes a table to *write*. Do not confuse it with [`crate::Table`], which is a table read
+/// from a file.
+///
+/// ```
+/// use excel::Area;
+/// use excel::write::{Table, TableColumn, Workbook};
+///
+/// let mut book = Workbook::new();
+/// let id = book.add_sheet("Items")?;
+/// let sheet = book.sheet(id);
+/// // The heading row and two data rows, three columns. The headings are written for you.
+/// sheet.add_table(
+///     Table::new(
+///         "Items",
+///         Area::new(0, 0, 2, 2),
+///         vec![TableColumn::new("Name"), TableColumn::new("Price"), TableColumn::new("With VAT").formula("=[@Price]*1.15")],
+///     )
+///     .style("Table Style Light 9"),
+/// )?;
+/// sheet.write(1, 0, "Pen", None)?.write(1, 1, 12.5, None)?;
+/// sheet.write(2, 0, "Ruler", None)?.write(2, 1, 8.0, None)?;
+/// # Ok::<(), excel::Error>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct Table {
     pub(crate) name: String,
@@ -151,7 +194,8 @@ pub struct Table {
     pub(crate) banded_rows: bool,
 }
 
-/// A column of a [`Table`].
+/// A column of a [`Table`] you write. Do not confuse it with [`crate::TableColumn`], which is a column
+/// of a table read from a file.
 #[derive(Debug, Clone)]
 pub struct TableColumn {
     pub(crate) header: String,
@@ -160,19 +204,22 @@ pub struct TableColumn {
 }
 
 impl TableColumn {
-    /// A column with a heading.
+    /// A column with a heading. The heading must be text with something in it, at most 255 characters,
+    /// and different from the other headings (ignoring case), or [`Worksheet::add_table`] refuses it.
     pub fn new(header: &str) -> Self {
         TableColumn { header: header.to_string(), formula: None, format: None }
     }
 
-    /// A calculated column: every row takes this formula (as typed in Excel, `[@Column]` allowed).
-    /// Rows you write a value into keep that value, as an override.
+    /// A calculated column: every row takes this formula (as typed in Excel, `[@Column]` allowed, newer
+    /// functions without any prefix). Rows you write a value into keep that value, as an override.
+    /// Excel keeps the formula for the column, so rows someone adds in Excel get it too.
     pub fn formula(mut self, formula: &str) -> Self {
         self.formula = Some(formula.to_string());
         self
     }
 
-    /// The format of the column's cells, which new rows typed into the table also take.
+    /// The format of the column's cells, which new rows typed into the table in Excel also take. Of the
+    /// format, the font, fill, number format and borders apply.
     pub fn format(mut self, format: FormatId) -> Self {
         self.format = Some(format);
         self
@@ -180,12 +227,16 @@ impl TableColumn {
 }
 
 impl Table {
-    /// A table covering `area`, its first row the headings, with Excel's default blue style.
+    /// A table called `name` covering `area`, its first row the headings, with Excel's default blue
+    /// style. `columns` must have one entry for each column of the area. The rules (a name Excel
+    /// accepts, at least one data row, no overlaps) are checked by [`Worksheet::add_table`].
     pub fn new(name: &str, area: Area, columns: Vec<TableColumn>) -> Self {
         Table { name: name.to_string(), area, columns, style: "TableStyleMedium2".into(), autofilter: true, banded_rows: true }
     }
 
-    /// One of Excel's table style names, such as `TableStyleMedium2` or `TableStyleLight9`.
+    /// One of Excel's table style names, such as `TableStyleMedium2` or `TableStyleLight9`. Spaces are
+    /// removed, so `"Table Style Light 9"` works. The name is not checked; Excel ignores one it does
+    /// not know.
     pub fn style(mut self, style: &str) -> Self {
         self.style = style.replace(' ', "");
         self
@@ -198,13 +249,26 @@ impl Table {
     }
 }
 
-/// When a conditional format applies.
+/// When a conditional format applies, for [`Worksheet::conditional_format`].
+///
+/// ```
+/// use excel::write::Rule;
+///
+/// // A formula, written for the top-left cell of the range; Excel moves it along for the others.
+/// let _ = Rule::Expression("=A1<50".into());
+/// // The cell compared with a value: `between` takes a second one.
+/// let _ = Rule::CellIs("greaterThan", "90".into(), None);
+/// let _ = Rule::CellIs("between", "40".into(), Some("60".into()));
+/// ```
 #[derive(Debug, Clone)]
 pub enum Rule {
-    /// When the formula (relative to the top-left cell of the range) is true.
+    /// When the formula (relative to the top-left cell of the range) is true. Written as you type it
+    /// in Excel, with or without the `=`.
     Expression(String),
-    /// When the cell compares with a value or formula: operator is one of `greaterThan`, `lessThan`,
-    /// `equal`, `notEqual`, `greaterThanOrEqual`, `lessThanOrEqual`, `between`, `notBetween`.
+    /// When the cell compares with a value or formula: the operator is one of `greaterThan`,
+    /// `lessThan`, `equal`, `notEqual`, `greaterThanOrEqual`, `lessThanOrEqual`, `between` or
+    /// `notBetween`; then the value, and a second value for `between` and `notBetween` only. The
+    /// operator is not checked: a misspelt one makes a file Excel complains about.
     CellIs(&'static str, String, Option<String>),
 }
 
@@ -228,6 +292,26 @@ enum DvKind {
 }
 
 /// A data validation rule (Data › Data Validation): a dropdown list or limits on what may be typed.
+/// Make one with a constructor, adjust it with the methods, and add it with
+/// [`Worksheet::data_validation`].
+///
+/// By default a value that breaks the rule is refused (Excel's "stop" style).
+///
+/// ```
+/// use excel::Area;
+/// use excel::write::{DataValidation, Workbook};
+///
+/// let mut book = Workbook::new();
+/// let id = book.add_sheet("Form")?;
+/// let sheet = book.sheet(id);
+/// sheet.data_validation(DataValidation::list_of(Area::new(1, 0, 20, 0), &["Open", "Closed"]));
+/// sheet.data_validation(
+///     DataValidation::whole(Area::new(1, 1, 20, 1), "greaterThanOrEqual", 1.0)
+///         .input_message("Quantity", "Enter 1 or more")
+///         .error_message("Not allowed", "Use a whole number, 1 or more"),
+/// );
+/// # Ok::<(), excel::Error>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct DataValidation {
     areas: Vec<Area>,
@@ -256,18 +340,22 @@ impl DataValidation {
         }
     }
 
-    /// A dropdown whose choices come from a range or name, such as `=SubAgencyList`.
+    /// A dropdown whose choices come from a range, a name or a table column, such as `=SubAgencyList` or
+    /// `=Lists!$A$2:$A$9`. At most 255 characters.
     pub fn list_from(area: Area, source: &str) -> Self {
         Self::new(area, DvKind::List, None, crate::formula::to_file(source, None).text, None)
     }
 
-    /// A dropdown of fixed choices.
+    /// A dropdown of fixed choices. Excel stores them as one piece of text of at most 255 characters,
+    /// so the list has to be short; use [`list_from`](DataValidation::list_from) for a long one.
     pub fn list_of(area: Area, choices: &[&str]) -> Self {
         let joined = choices.join(",").replace('"', "\"\"");
         Self::new(area, DvKind::List, None, format!("\"{joined}\""), None)
     }
 
-    /// A date compared with a serial number: operator as in [`Rule::CellIs`].
+    /// A date compared with a serial number ([`date::serial`](crate::date::serial)): the operator is
+    /// one of the ones listed on [`Rule::CellIs`], other than `between` (use
+    /// [`date_between`](DataValidation::date_between)).
     pub fn date(area: Area, operator: &'static str, serial: f64) -> Self {
         Self::new(area, DvKind::Date, Some(operator), format_number(serial), None)
     }
@@ -277,12 +365,14 @@ impl DataValidation {
         Self::new(area, DvKind::Date, Some("between"), format_number(first), Some(format_number(last)))
     }
 
-    /// A whole number compared with a value.
+    /// A whole number compared with a value: the operator is one of the ones listed on [`Rule::CellIs`],
+    /// other than `between`.
     pub fn whole(area: Area, operator: &'static str, value: f64) -> Self {
         Self::new(area, DvKind::Whole, Some(operator), format_number(value), None)
     }
 
-    /// A decimal number compared with a value.
+    /// A number (with or without a fraction) compared with a value: the operator is one of the ones
+    /// listed on [`Rule::CellIs`], other than `between`.
     pub fn decimal(area: Area, operator: &'static str, value: f64) -> Self {
         Self::new(area, DvKind::Decimal, Some(operator), format_number(value), None)
     }
@@ -292,7 +382,8 @@ impl DataValidation {
         Self::new(area, DvKind::TextLength, Some("lessThanOrEqual"), max.to_string(), None)
     }
 
-    /// Anything that makes the formula true.
+    /// Anything that makes the formula true, written for the top-left cell of the area (as in a
+    /// conditional format): `=COUNTIF($A$2:$A$20,A2)=1` allows each value once.
     pub fn custom(area: Area, formula: &str) -> Self {
         Self::new(area, DvKind::Custom, None, crate::formula::to_file(formula, None).text, None)
     }
@@ -349,6 +440,24 @@ impl DataValidation {
 }
 
 /// A worksheet in a [`super::Workbook`]. Write cells in any order; rows are sorted when saving.
+///
+/// You get one from [`Workbook::sheet`](super::Workbook::sheet). Rows and columns are zero-based.
+/// Methods that cannot fail return `&mut Self`, and ones that can return `Result<&mut Self>`, so
+/// calls chain with `?`. Features whose rules can only be checked once everything is written (merges,
+/// filters, validations) are checked when the workbook is saved.
+///
+/// ```
+/// use excel::write::{Format, Workbook};
+///
+/// let mut book = Workbook::new();
+/// let bold = book.add_format(Format::new().bold());
+/// let id = book.add_sheet("Report")?;
+/// let sheet = book.sheet(id);
+/// sheet.write(0, 0, "Item", Some(bold))?.write(0, 1, "Price", Some(bold))?;
+/// sheet.write(1, 0, "Pen", None)?.write(1, 1, 12.5, None)?;
+/// sheet.set_column_width(0, 1, 14.0).freeze_panes(1, 0);
+/// # Ok::<(), excel::Error>(())
+/// ```
 pub struct Worksheet {
     pub(crate) name: String,
     pub(crate) cells: Vec<CellRec>,
@@ -407,7 +516,7 @@ impl Worksheet {
         }
     }
 
-    /// The sheet's name.
+    /// The sheet's name, as given to [`Workbook::add_sheet`](super::Workbook::add_sheet).
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -418,7 +527,28 @@ impl Worksheet {
         Ok(())
     }
 
-    /// Writes a value (zero-based row and column). A later write to the same cell wins.
+    /// Writes a value (zero-based row and column) with an optional format. A later write to the same
+    /// cell wins; cells may be written in any order.
+    ///
+    /// The value is anything that converts into a [`CellValue`]. Empty text is written as a blank
+    /// cell, and text goes up to 32,767 characters (counted in UTF-16 code units).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a cell past Excel's last (row 1,048,575, column 16,383), a number that is
+    /// not finite, or text that is too long.
+    ///
+    /// ```
+    /// use excel::write::{CellValue, Workbook};
+    ///
+    /// let mut book = Workbook::new();
+    /// let id = book.add_sheet("S")?;
+    /// let sheet = book.sheet(id);
+    /// sheet.write(0, 0, "Name", None)?.write(0, 1, 42, None)?;
+    /// assert!(sheet.write(0, 2, f64::NAN, None).is_err());
+    /// assert!(sheet.write(2_000_000, 0, "too far down", None).is_err());
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn write<'a>(&mut self, row: u32, col: u16, value: impl Into<CellValue<'a>>, format: Option<FormatId>) -> Result<&mut Self> {
         let data = match value.into() {
             CellValue::Number(n) | CellValue::Date(n) => {
@@ -443,7 +573,11 @@ impl Worksheet {
         Ok(self)
     }
 
-    /// Writes a value at an `A1` address.
+    /// Writes a value at an `A1` address (`B3`; dollar signs and any case are fine).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for text that is not a cell address, and those of [`write`](Worksheet::write).
     pub fn write_at<'a>(&mut self, cell: &str, value: impl Into<CellValue<'a>>, format: Option<FormatId>) -> Result<&mut Self> {
         let (r, c) = crate::cell::parse_cell(cell)?;
         self.write(r, c, value, format)
@@ -453,6 +587,29 @@ impl Worksheet {
     /// `=F5#`). `cached` is the result Excel shows until it recalculates; the workbook asks Excel to
     /// recalculate when it opens, so it may be `CellValue::Blank`. Formulas whose functions return
     /// arrays (FILTER, XLOOKUP, GROUPBY, …) become dynamic arrays that spill.
+    ///
+    /// The formula is translated for the file (`_xlfn.` prefixes, `[@Column]` in a table, and so
+    /// on; see [`formula::to_file`](crate::formula::to_file)) but not checked or calculated. Give a real
+    /// `cached` result when other programs will read the file without calculating it. A run of
+    /// identical formulas down a column is stored once, as Excel does
+    /// ([`set_shared_formulas`](super::Workbook::set_shared_formulas)).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a cell past Excel's last, a formula over 8,192 characters, or a cached
+    /// number that is not finite.
+    ///
+    /// ```
+    /// use excel::write::{CellValue, Workbook};
+    ///
+    /// let mut book = Workbook::new();
+    /// let id = book.add_sheet("Calc")?;
+    /// let sheet = book.sheet(id);
+    /// sheet.write(0, 0, 10.0, None)?.write(1, 0, 20.0, None)?;
+    /// sheet.formula(2, 0, "=SUM(A1:A2)", None, 30.0)?; // with its result
+    /// sheet.formula(3, 0, "=XLOOKUP(10,A1:A2,A1:A2)", None, CellValue::Blank)?; // Excel works it out
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn formula<'a>(
         &mut self,
         row: u32,
@@ -477,7 +634,12 @@ impl Worksheet {
         Ok(self)
     }
 
-    /// Writes a formula at an `A1` address.
+    /// Writes a formula at an `A1` address. See [`formula`](Worksheet::formula).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`formula`](Worksheet::formula), and [`Error::Invalid`] for text that is not a cell
+    /// address.
     pub fn formula_at<'a>(
         &mut self,
         cell: &str,
@@ -490,7 +652,19 @@ impl Worksheet {
     }
 
     /// Writes a formula that always spills as a dynamic array, even if none of its functions is one
-    /// Excel marks as returning arrays (`=MMULT(…)`, `=A1:A9*2`).
+    /// Excel marks as returning arrays (`=MMULT(…)`, `=A1:A9*2`). It has no cached result; Excel works
+    /// it out when the file opens.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a cell past Excel's last or a formula over 8,192 characters.
+    ///
+    /// ```
+    /// # let mut book = excel::write::Workbook::new();
+    /// # let id = book.add_sheet("S")?;
+    /// book.sheet(id).dynamic_formula(0, 2, "=A1:A3*2", None)?; // spills into C1:C3
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn dynamic_formula(&mut self, row: u32, col: u16, formula: &str, format: Option<FormatId>) -> Result<&mut Self> {
         check_formula(formula)?;
         let id = self.formulas.id(formula);
@@ -509,12 +683,13 @@ impl Worksheet {
     }
 
     /// Gives columns `first..=last` a format for their empty cells (and cells written without one).
+    /// A cell written with a format of its own keeps it.
     pub fn set_column_format(&mut self, first: u16, last: u16, format: FormatId) -> &mut Self {
         self.edit_cols(first, last, |c| c.style = Some(format.0));
         self
     }
 
-    /// Hides columns `first..=last`.
+    /// Hides columns `first..=last` (zero-based; the ends may come in either order).
     pub fn hide_columns(&mut self, first: u16, last: u16) -> &mut Self {
         self.edit_cols(first, last, |c| c.hidden = true);
         self
@@ -571,8 +746,9 @@ impl Worksheet {
         self.cols = merged;
     }
 
-    /// Sets a row's height in points.
-    /// Excel's tallest row is 409.5 points; a height that is not a number is ignored.
+    /// Sets a row's height in points (zero-based row). Excel's tallest row is 409.5 points, and a
+    /// bigger height is brought into line; a height that is not a number is ignored. The setting is
+    /// kept even for a row with no cells.
     pub fn set_row_height(&mut self, row: u32, points: f64) -> &mut Self {
         if points.is_finite() {
             self.rows.entry(row).or_default().height = Some(points.clamp(0.0, 409.5));
@@ -580,43 +756,47 @@ impl Worksheet {
         self
     }
 
-    /// Hides a row.
+    /// Hides a row (zero-based).
     pub fn hide_row(&mut self, row: u32) -> &mut Self {
         self.rows.entry(row).or_default().hidden = true;
         self
     }
 
-    /// Freezes the rows above `row` and the columns left of `col` (Excel's Freeze Panes at that cell).
+    /// Freezes the rows above `row` and the columns left of `col` (Excel's Freeze Panes with the cursor
+    /// at that cell). `freeze_panes(1, 0)` keeps the first row in view; `freeze_panes(0, 0)` removes a
+    /// freeze.
     pub fn freeze_panes(&mut self, row: u32, col: u16) -> &mut Self {
         self.freeze = (row > 0 || col > 0).then_some((row, col));
         self
     }
 
-    /// Zoom percentage, 10 to 400.
+    /// Zoom percentage, 10 to 400 (anything outside is brought into line). The default is 100.
     pub fn set_zoom(&mut self, percent: u16) -> &mut Self {
         self.zoom = Some(percent.clamp(10, 400));
         self
     }
 
-    /// Colours the sheet's tab.
+    /// Colours the sheet's tab (the name at the bottom of the window).
     pub fn set_tab_color(&mut self, color: super::Color) -> &mut Self {
         self.tab_color = Some(color);
         self
     }
 
-    /// Hides the sheet's tab.
+    /// Hides the sheet's tab; the person can unhide it in Excel. At least one sheet must stay
+    /// visible, or saving fails with [`Error::Invalid`]. The crate cannot write a "very hidden" sheet.
     pub fn hide(&mut self) -> &mut Self {
         self.hidden = true;
         self
     }
 
-    /// Hides the gridlines.
+    /// Hides the sheet's gridlines.
     pub fn hide_gridlines(&mut self) -> &mut Self {
         self.gridlines = false;
         self
     }
 
-    /// Merges cells; write the value into the top-left one.
+    /// Merges cells; write the value into the top-left one. Merges that overlap each other or a table,
+    /// or run back to front or past Excel's last cell, are refused when the workbook is saved.
     pub fn merge(&mut self, area: Area) -> &mut Self {
         self.merges.push(area);
         self
@@ -624,6 +804,27 @@ impl Worksheet {
 
     /// Adds a table. Its header row is written from the column headings; calculated columns fill
     /// every data row you leave empty.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when Excel would repair the file: an area that is back to front or past the
+    /// last cell, no row under the headings, a column count that does not match the area, a table name
+    /// Excel does not accept, an empty, over-long or repeated heading, or an overlap with another table.
+    /// (A name that is already used on another sheet is found when the workbook is saved.)
+    ///
+    /// ```
+    /// use excel::Area;
+    /// use excel::write::{Table, TableColumn, Workbook};
+    ///
+    /// let mut book = Workbook::new();
+    /// let id = book.add_sheet("S")?;
+    /// let sheet = book.sheet(id);
+    /// let columns = || vec![TableColumn::new("Name"), TableColumn::new("Qty")];
+    /// assert!(sheet.add_table(Table::new("Stock", Area::new(0, 0, 3, 1), columns())).is_ok());
+    /// assert!(sheet.add_table(Table::new("A1", Area::new(5, 0, 8, 1), columns())).is_err()); // reads as a cell
+    /// assert!(sheet.add_table(Table::new("Tiny", Area::new(5, 0, 5, 1), columns())).is_err()); // no data row
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn add_table(&mut self, table: Table) -> Result<&mut Self> {
         let a = &table.area;
         if a.first_row > a.last_row || a.first_col > a.last_col || a.last_row > MAX_ROW || a.last_col > MAX_COL {
@@ -661,7 +862,20 @@ impl Worksheet {
         Ok(self)
     }
 
-    /// Adds a conditional format over one or more ranges.
+    /// Adds a conditional format over one or more areas: the cells get `format` when `rule` is true.
+    /// Of the format, the font, fill, number format and borders apply. Formulas in the rule are
+    /// translated as in [`formula`](Worksheet::formula).
+    ///
+    /// ```
+    /// use excel::Area;
+    /// use excel::write::{Color, Format, Rule, Workbook};
+    ///
+    /// let mut book = Workbook::new();
+    /// let id = book.add_sheet("Scores")?;
+    /// let red = Format::new().fill(Color::hex("#FFC7CE")).font_color(Color::hex("#9C0006"));
+    /// book.sheet(id).conditional_format(&[Area::new(0, 0, 9, 0)], Rule::CellIs("lessThan", "50".into(), None), red);
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn conditional_format(&mut self, areas: &[Area], rule: Rule, format: Format) -> &mut Self {
         let rule = match rule {
             Rule::Expression(f) => Rule::Expression(crate::formula::to_file(&f, None).text),
@@ -673,21 +887,49 @@ impl Worksheet {
         self
     }
 
-    /// Adds a data validation rule.
+    /// Adds a data validation rule. The limits on its texts are checked when the workbook is saved.
     pub fn data_validation(&mut self, validation: DataValidation) -> &mut Self {
         self.validations.push(validation);
         self
     }
 
     /// Puts a picture on the sheet with its top left corner at a cell (zero-based row and column).
-    /// Pictures and charts on one sheet share the sheet's drawing.
+    /// Pictures and charts on one sheet share the sheet's drawing. Make the [`Image`] with
+    /// [`Image::from_path`] or [`Image::from_bytes`].
+    ///
+    /// ```
+    /// # use excel::write::{Image, Workbook};
+    /// # let mut book = Workbook::new();
+    /// # let id = book.add_sheet("S")?;
+    /// # let bytes = [b"GIF89a".as_slice(), &[10, 0, 10, 0]].concat(); // a made-up GIF header
+    /// let logo = Image::from_bytes(bytes)?.scale(0.5, 0.5); // or Image::from_path("logo.png")?
+    /// book.sheet(id).insert_image(1, 1, logo);
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn insert_image(&mut self, row: u32, col: u16, image: Image) -> &mut Self {
         self.drawings.push(Placed::Image { row, col, image });
         self
     }
 
-    /// Puts a chart on the sheet with its top left corner at a cell. Fails if the chart has no
-    /// series or a range is not a range.
+    /// Puts a chart on the sheet with its top left corner at a cell. Excel reads the chart's ranges
+    /// itself, so it follows the cells.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if the chart has no series, a range is not a range such as `A2:A10` or
+    /// `Data!$B$2:$B$9`, or the cell is past Excel's last.
+    ///
+    /// ```
+    /// use excel::write::{Chart, ChartKind, Series, Workbook};
+    ///
+    /// let mut book = Workbook::new();
+    /// let id = book.add_sheet("Data")?;
+    /// let sheet = book.sheet(id);
+    /// for r in 0..4u32 { sheet.write(r, 0, f64::from(r) * 2.0, None)?; }
+    /// sheet.insert_chart(0, 2, Chart::new(ChartKind::Line).series(Series::new("A1:A4")))?;
+    /// assert!(sheet.insert_chart(0, 2, Chart::new(ChartKind::Line)).is_err()); // no series
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn insert_chart(&mut self, row: u32, col: u16, mut chart: Chart) -> Result<&mut Self> {
         check(row, col)?;
         chart.resolve(&self.name)?;

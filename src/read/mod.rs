@@ -1,4 +1,6 @@
-//! Reading workbooks.
+//! Reading workbooks: [`Workbook`] opens a file, and gives its sheets as a stream of rows
+//! ([`Workbook::rows`]) or a grid ([`Workbook::range`]). See the
+//! [guide chapter on reading](crate::guide::reading).
 
 mod range;
 mod rows;
@@ -21,24 +23,48 @@ use crate::xml::{Event, Reader, local};
 use crate::zip::Archive;
 
 /// What a cell holds.
+///
+/// `Value` is `Copy`. Text is borrowed from the workbook, so a `Value` cannot outlive the
+/// [`Range`] or [`Row`] it came from. For a formula cell, the value is the *last calculated result*
+/// stored in the file: the crate does not calculate formulas.
+///
+/// ```
+/// use excel::{CellError, Value};
+///
+/// fn describe(v: Value<'_>) -> String {
+///     match v {
+///         Value::Empty => "empty".into(),
+///         Value::Number(n) => format!("number {n}"),
+///         Value::Date(n) => format!("date, serial {n}"),
+///         Value::Text(t) => format!("text {t:?}"),
+///         Value::Bool(b) => format!("boolean {b}"),
+///         Value::Error(e) => format!("error {e}"),
+///     }
+/// }
+/// assert_eq!(describe(Value::Text("hi")), "text \"hi\"");
+/// assert_eq!(describe(Value::Error(CellError::Div0)), "error #DIV/0!");
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Value<'a> {
-    /// Nothing.
+    /// Nothing: the cell is not in the file, or has only a format.
     Empty,
     /// A number.
     Number(f64),
-    /// A number formatted as a date or time: the serial number (see [`crate::date`]).
+    /// A number that the cell's format shows as a date or time: the serial number. Turn it into a
+    /// calendar date with [`date::from_serial`](crate::date::from_serial), passing
+    /// [`Workbook::is_1904`].
     Date(f64),
-    /// Text.
+    /// Text, borrowed from the workbook.
     Text(&'a str),
     /// TRUE or FALSE.
     Bool(bool),
-    /// An error such as `#N/A`.
+    /// An error such as `#N/A`; see [`CellError`].
     Error(CellError),
 }
 
 impl<'a> Value<'a> {
-    /// The text, if this is text.
+    /// The text, if this is text. Numbers, dates and the rest give `None`: use
+    /// [`to_text`](Value::to_text) to turn any value into text.
     pub fn as_str(&self) -> Option<&'a str> {
         match self {
             Value::Text(s) => Some(s),
@@ -46,7 +72,8 @@ impl<'a> Value<'a> {
         }
     }
 
-    /// The number, if this is a number or a date.
+    /// The number, if this is a number or a date (a date's serial number). Text that looks like a
+    /// number gives `None`.
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Value::Number(n) | Value::Date(n) => Some(*n),
@@ -54,13 +81,27 @@ impl<'a> Value<'a> {
         }
     }
 
-    /// True for an empty cell, or one holding empty text.
+    /// True for an empty cell, or one holding empty text. A cell holding only spaces is not empty.
     pub fn is_empty(&self) -> bool {
         matches!(self, Value::Empty) || matches!(self, Value::Text(s) if s.is_empty())
     }
 
     /// The value as plain text: numbers in their shortest form, dates as `YYYY-MM-DD` (with the time
-    /// when there is one), booleans as `TRUE`/`FALSE`.
+    /// when there is one), booleans as `TRUE`/`FALSE`, errors as Excel writes them, and an empty cell as
+    /// `""`.
+    ///
+    /// This is not what Excel *shows*: the cell's number format is not applied. Dates are read on the
+    /// 1900 date system, because a `Value` does not know its workbook; for a 1904 workbook convert the
+    /// serial with [`date::from_serial`](crate::date::from_serial).
+    ///
+    /// ```
+    /// use excel::Value;
+    /// assert_eq!(Value::Number(12.5).to_text(), "12.5");
+    /// assert_eq!(Value::Number(1e20).to_text(), "1E20");
+    /// assert_eq!(Value::Date(46327.0).to_text(), "2026-11-01");
+    /// assert_eq!(Value::Date(46327.5).to_text(), "2026-11-01 12:00:00");
+    /// assert_eq!(Value::Bool(true).to_text(), "TRUE");
+    /// ```
     pub fn to_text(&self) -> String {
         match self {
             Value::Empty => String::new(),
@@ -78,10 +119,20 @@ impl<'a> Value<'a> {
 
 /// chrono conversions (the `chrono` feature). These read serials on the 1900 date system, as
 /// [`Value::to_text`] does; for a workbook on the 1904 system ([`Workbook::is_1904`]) use
-/// [`crate::date::to_chrono`] with `true`.
+/// [`crate::date::to_chrono`] with `true`. See the [chrono chapter](crate::guide::chrono_dates).
+///
+/// ```
+/// # #[cfg(feature = "chrono")] {
+/// use excel::Value;
+/// let when = Value::Date(46327.5).as_datetime().unwrap();
+/// assert_eq!(when.to_string(), "2026-11-01 12:00:00");
+/// assert_eq!(Value::Text("no").as_datetime(), None);
+/// # }
+/// ```
 #[cfg(feature = "chrono")]
 impl Value<'_> {
-    /// A date or number as a date and time.
+    /// A date or number as a date and time, to the millisecond. `None` for text, booleans, errors and
+    /// empty cells, and for negative or non-finite numbers.
     pub fn as_datetime(&self) -> Option<chrono::NaiveDateTime> {
         match self {
             Value::Date(n) | Value::Number(n) => crate::date::to_chrono(*n, false),
@@ -117,7 +168,24 @@ pub(crate) fn format_number(n: f64) -> String {
     if (1e-6..1e16).contains(&a) { format!("{n}") } else { format!("{n:E}") }
 }
 
-/// A table (Insert › Table) as the file defines it.
+/// A table (Insert › Table) as the file defines it, from [`Workbook::tables`], [`Workbook::table`] or
+/// [`Editor::tables`](crate::Editor::tables).
+///
+/// Do not confuse it with [`write::Table`](crate::write::Table), which describes a table to *write*.
+///
+/// ```
+/// # use excel::{Area, write::{Table as T, TableColumn as C, Workbook as W}};
+/// # let mut w = W::new();
+/// # let id = w.add_sheet("Data")?;
+/// # w.sheet(id).add_table(T::new("Sales", Area::new(0, 0, 2, 1), vec![C::new("Item"), C::new("Price")]))?;
+/// # let book = excel::Workbook::from_bytes(w.to_bytes()?)?;
+/// let table = book.table("sales")?; // not case sensitive
+/// assert_eq!((table.name.as_str(), table.sheet.as_str()), ("Sales", "Data"));
+/// assert_eq!(table.area.name(), "A1:B3");
+/// assert_eq!(table.data_area().map(|a| a.name()).as_deref(), Some("A2:B3"));
+/// assert_eq!(table.column("price"), Some(1));
+/// # Ok::<(), excel::Error>(())
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct Table {
     /// The table's name, used in formulas (`Ledger[Client]`).
@@ -136,30 +204,62 @@ pub struct Table {
     pub(crate) sheet_part: String,
 }
 
-/// A table column.
+/// A column of a [`Table`] you read. Do not confuse it with
+/// [`write::TableColumn`](crate::write::TableColumn).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableColumn {
     /// The heading.
     pub name: String,
-    /// The calculated column formula every row takes, as stored, if the column has one.
+    /// The calculated column formula every row takes, as stored (no `=`, and table references in
+    /// their long form), if the column has one.
     pub formula: Option<String>,
 }
 
 impl Table {
-    /// The rows between the header and any totals row.
+    /// The rows between the header and any totals row, or `None` when there are none.
     pub fn data_area(&self) -> Option<Area> {
         let first = self.area.first_row + self.header_rows;
         let last = self.area.last_row.checked_sub(self.totals_rows)?;
         (first <= last).then(|| Area::new(first, self.area.first_col, last, self.area.last_col))
     }
 
-    /// The zero-based sheet column of a heading.
+    /// The zero-based **sheet** column of a heading (not its position in the table), matched ignoring
+    /// case. `None` if the table has no such column.
     pub fn column(&self, heading: &str) -> Option<u16> {
         self.columns.iter().position(|c| c.name.eq_ignore_ascii_case(heading)).map(|i| self.area.first_col + i as u16)
     }
 }
 
 /// A workbook opened for reading.
+///
+/// Open one with [`open`](Workbook::open), [`from_bytes`](Workbook::from_bytes) or
+/// [`from_reader`](Workbook::from_reader), then read a sheet with [`rows`](Workbook::rows) (a stream),
+/// [`range`](Workbook::range) (the whole sheet as a grid) or [`range_in`](Workbook::range_in) (part of
+/// it). The whole file is held in memory while the `Workbook` lives. Reading never changes the file.
+///
+/// It reads `.xlsx` and `.xlsm`, and also Excel 97–2003 `.xls` and "XML Spreadsheet 2003" files,
+/// through the same methods; see [Old and odd files](crate::guide::old_and_odd_files).
+///
+/// This is the reader. The type for writing is [`write::Workbook`](crate::write::Workbook), and the
+/// one for changing a file in place is [`Editor`](crate::Editor).
+///
+/// ```
+/// use excel::{Value, Workbook};
+/// # let bytes = {
+/// #     let mut w = excel::write::Workbook::new();
+/// #     let id = w.add_sheet("Data")?;
+/// #     w.sheet(id).write(0, 0, "Item", None)?.write(0, 1, "Price", None)?;
+/// #     w.sheet(id).write(1, 0, "Pen", None)?.write(1, 1, 12.5, None)?;
+/// #     w.to_bytes()?
+/// # };
+/// let book = Workbook::from_bytes(bytes)?; // or Workbook::open("book.xlsx")?
+/// assert_eq!(book.sheet_names(), ["Data"]);
+///
+/// let range = book.range("Data")?;
+/// assert_eq!(range.get(1, 0), Value::Text("Pen"));
+/// assert_eq!(range.get(1, 1), Value::Number(12.5));
+/// # Ok::<(), excel::Error>(())
+/// ```
 pub struct Workbook {
     pub(crate) archive: Archive,
     sheets: Vec<SheetInfo>,
@@ -172,13 +272,36 @@ pub struct Workbook {
 }
 
 impl Workbook {
-    /// Opens an `.xlsx`, `.xlsm` or Excel 97–2003 `.xls` file.
+    /// Opens a workbook file: an `.xlsx`, `.xlsm`, Excel 97–2003 `.xls`, or XML Spreadsheet 2003 file.
+    /// The kind is worked out from the contents, not the file name. The whole file is read into memory.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] if the file cannot be read; otherwise the errors of
+    /// [`from_bytes`](Workbook::from_bytes).
+    ///
+    /// ```no_run
+    /// let book = excel::Workbook::open("report.xlsx")?;
+    /// println!("{:?}", book.sheet_names());
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::from_bytes(std::fs::read(path)?)
     }
 
     /// Reads a workbook from anything that reads: an upload, a network stream, a file you already
     /// opened. The whole file is read into memory first, which is what makes reading it fast.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] if the reader fails; otherwise the errors of [`from_bytes`](Workbook::from_bytes).
+    ///
+    /// ```
+    /// # let bytes = excel::write::Workbook::new().to_bytes()?;
+    /// let book = excel::Workbook::from_reader(std::io::Cursor::new(bytes))?;
+    /// assert_eq!(book.sheet_names(), ["Sheet1"]);
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn from_reader(mut reader: impl std::io::Read) -> Result<Self> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes)?;
@@ -186,6 +309,20 @@ impl Workbook {
     }
 
     /// Reads a workbook already in memory.
+    ///
+    /// It looks at the bytes to decide what the file is: a zip package (`.xlsx`, `.xlsm`), an OLE
+    /// compound file (`.xls`), XML Spreadsheet 2003, or text. Only the package index, shared strings
+    /// and styles are read here; a sheet is read when you ask for it.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Encrypted`] for a password-protected workbook.
+    /// - [`Error::Unsupported`] for plain text (CSV and the like) and for Excel 5.0/95 files.
+    /// - [`Error::Zip`], [`Error::MissingPart`] or [`Error::Xml`] for a file that is not a workbook or is
+    ///   damaged.
+    ///
+    /// An `.xlsb` file is not read, but is not an error either: it opens as a workbook with no
+    /// sheets. See [Old and odd files](crate::guide::old_and_odd_files).
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
         if crate::xls::is_compound(&bytes) {
             let book = crate::xls::read(&bytes)?;
@@ -231,27 +368,43 @@ impl Workbook {
         Ok(Workbook { archive, sheets: wb.sheets, names: wb.names, date1904: wb.date1904, strings, styles, xls: None })
     }
 
-    /// The sheets in tab order.
+    /// The sheets in tab order, with each one's name, visibility and kind. Hidden sheets are included.
     pub fn sheets(&self) -> &[SheetInfo] {
         &self.sheets
     }
 
-    /// The sheet names in tab order.
+    /// The sheet names in tab order, hidden sheets included.
     pub fn sheet_names(&self) -> Vec<&str> {
         self.sheets.iter().map(|s| s.name.as_str()).collect()
     }
 
-    /// Names defined in the workbook.
+    /// Names defined in the workbook (Formulas › Name Manager), local ones included. Always empty for
+    /// `.xls` and XML Spreadsheet 2003 files.
     pub fn defined_names(&self) -> &[DefinedName] {
         &self.names
     }
 
-    /// True when the workbook counts dates from 1904 (old Mac workbooks).
+    /// True when the workbook counts dates from 1904 (old Mac workbooks) rather than 1900. Pass it to
+    /// [`date::from_serial`](crate::date::from_serial).
     pub fn is_1904(&self) -> bool {
         self.date1904
     }
 
-    /// The number format code of a cell style.
+    /// The number format code of a cell style, such as `0.00%` or `dd mmm yyyy`; `General` for style 0
+    /// and for a style number the workbook does not have. The style number comes from
+    /// [`Cell::style`] or [`Range::style`], and means nothing in another workbook.
+    ///
+    /// ```
+    /// # use excel::write::{Format, Workbook as W};
+    /// # let mut w = W::new();
+    /// # let pct = w.add_format(Format::new().num_format("0.0%"));
+    /// # let id = w.add_sheet("S")?;
+    /// # w.sheet(id).write(0, 0, 0.5, Some(pct))?;
+    /// # let book = excel::Workbook::from_bytes(w.to_bytes()?)?;
+    /// let range = book.range("S")?;
+    /// assert_eq!(book.number_format(range.style(0, 0)), "0.0%");
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn number_format(&self, style: u32) -> &str {
         self.styles.formats.get(style as usize).map_or("General", |f| &**f)
     }
@@ -266,12 +419,29 @@ impl Workbook {
 
     /// Streams a sheet's rows. Uses little memory whatever the sheet's size.
     ///
-    /// ```no_run
-    /// let book = excel::Workbook::open("ledger.xlsx")?;
+    /// Call [`Rows::next_row`] until it gives `None`. Rows with no cells are skipped, so use
+    /// [`Row::index`] for the row number. For formulas, add [`Rows::with_formulas`]. The sheet name is
+    /// matched exactly first, then ignoring case.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSuchSheet`] if there is no such sheet, and [`Error::Unsupported`] if it is not a
+    /// worksheet (a chart sheet, say). Problems in the sheet's XML show up from `next_row`.
+    ///
+    /// ```
+    /// # let bytes = {
+    /// #     let mut w = excel::write::Workbook::new();
+    /// #     let id = w.add_sheet("Data")?;
+    /// #     w.sheet(id).write(0, 0, 1.0, None)?.write(3, 0, 2.0, None)?;
+    /// #     w.to_bytes()?
+    /// # };
+    /// let book = excel::Workbook::from_bytes(bytes)?;
+    /// let mut total = 0.0;
     /// let mut rows = book.rows("Data")?;
     /// while let Some(row) = rows.next_row()? {
-    ///     println!("{} {:?}", row.index, row.get(10));
+    ///     total += row.get(0).as_f64().unwrap_or(0.0);
     /// }
+    /// assert_eq!(total, 3.0);
     /// # Ok::<(), excel::Error>(())
     /// ```
     pub fn rows(&self, sheet: &str) -> Result<Rows<'_>> {
@@ -282,7 +452,9 @@ impl Workbook {
         self.rows_of_part(&info.part)
     }
 
-    /// True for an Excel 97–2003 workbook (`.xls`).
+    /// True for an Excel 97–2003 workbook (`.xls`), and also for an XML Spreadsheet 2003 file, because
+    /// both are read whole when opened and share a reader. Such a workbook has no formula text, tables
+    /// or defined names, and cannot be edited.
     pub fn is_xls(&self) -> bool {
         self.xls.is_some()
     }
@@ -303,18 +475,90 @@ impl Workbook {
         Ok(info.part.clone())
     }
 
-    /// Reads a whole sheet into a grid.
+    /// Reads a whole sheet into a [`Range`]: a grid covering every cell that holds something.
+    ///
+    /// For an `.xlsx` this reads on every core. The grid costs about 20 bytes a cell over the used
+    /// area; for a sheet too big for that, use [`rows`](Workbook::rows) or
+    /// [`range_in`](Workbook::range_in). Formulas are not read; see
+    /// [`range_with_formulas`](Workbook::range_with_formulas).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSuchSheet`], [`Error::Unsupported`] for a sheet that is not a worksheet or whose area
+    /// is too sparse to hold as a grid (over 67 million cells with fewer than one in 64 filled), or an
+    /// [`Error::Xml`] for a damaged sheet.
+    ///
+    /// ```
+    /// # let bytes = {
+    /// #     let mut w = excel::write::Workbook::new();
+    /// #     let id = w.add_sheet("Data")?;
+    /// #     w.sheet(id).write(1, 1, "x", None)?.write(2, 3, 5.0, None)?;
+    /// #     w.to_bytes()?
+    /// # };
+    /// let book = excel::Workbook::from_bytes(bytes)?;
+    /// let range = book.range("Data")?;
+    /// assert_eq!(range.area().unwrap().name(), "B2:D3");
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn range(&self, sheet: &str) -> Result<Range<'_>> {
         Range::read(self, &self.worksheet_part(sheet)?, None, false)
     }
 
-    /// Reads a whole sheet into a grid, with each cell's formula.
+    /// Reads a whole sheet into a grid, with each cell's formula too. Read them with
+    /// [`Range::formula`]. Formulas come back as the file stores them, without the `=`; undo that with
+    /// [`formula::to_display`](crate::formula::to_display). Shared formulas are spelled out for every
+    /// cell.
+    ///
+    /// This reads on one thread. `.xls` and XML Spreadsheet 2003 files have no formula text, so every
+    /// `formula` is `None`. The errors are those of [`range`](Workbook::range).
+    ///
+    /// ```
+    /// # let bytes = {
+    /// #     let mut w = excel::write::Workbook::new();
+    /// #     let id = w.add_sheet("Data")?;
+    /// #     w.sheet(id).write(0, 0, 2.0, None)?;
+    /// #     w.sheet(id).formula(1, 0, "=A1*2", None, 4.0)?;
+    /// #     w.to_bytes()?
+    /// # };
+    /// let book = excel::Workbook::from_bytes(bytes)?;
+    /// let range = book.range_with_formulas("Data")?;
+    /// assert_eq!(range.formula(1, 0), Some("A1*2"));
+    /// assert_eq!(range.get(1, 0).as_f64(), Some(4.0)); // the stored result
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn range_with_formulas(&self, sheet: &str) -> Result<Range<'_>> {
         Range::read(self, &self.worksheet_part(sheet)?, None, true)
     }
 
-    /// Reads the cells inside `area` of a sheet into a grid covering exactly that area. Rows outside
-    /// it are skipped as they're read, so this is quicker than reading the whole sheet.
+    /// Reads the cells inside `area` of a sheet into a grid covering exactly that area, even where the
+    /// sheet is empty. Rows outside it are skipped as they're read, so it holds only the area in
+    /// memory. Positions stay in sheet coordinates: `range.get(row, col)` takes the same numbers as for
+    /// the whole sheet.
+    ///
+    /// The first row of the area is the first row of the range, so a range you want to
+    /// [`deserialize`](Range::deserialize) should include the heading row.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, if `area`'s last row or column is before its first (see [`Area`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`range`](Workbook::range).
+    ///
+    /// ```
+    /// # let bytes = {
+    /// #     let mut w = excel::write::Workbook::new();
+    /// #     let id = w.add_sheet("Data")?;
+    /// #     for r in 0..10u32 { w.sheet(id).write(r, 0, f64::from(r), None)?; }
+    /// #     w.to_bytes()?
+    /// # };
+    /// let book = excel::Workbook::from_bytes(bytes)?;
+    /// let part = book.range_in("Data", excel::Area::parse("A3:B5")?)?;
+    /// assert_eq!((part.height(), part.width()), (3, 2));
+    /// assert_eq!(part.get(2, 0), excel::Value::Number(2.0));
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn range_in(&self, sheet: &str, area: Area) -> Result<Range<'_>> {
         Range::read(self, &self.worksheet_part(sheet)?, Some(area), false)
     }
@@ -322,7 +566,24 @@ impl Workbook {
     /// The merged areas of a sheet (Home › Merge & Center), in the order the file lists them.
     ///
     /// Only the top-left cell of a merged area holds a value. This reads the sheet's part again,
-    /// so call it once per sheet rather than once per cell.
+    /// so call it once per sheet rather than once per cell. It works for `.xls` and XML Spreadsheet
+    /// 2003 files too.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSuchSheet`], or [`Error::Unsupported`] if the sheet is not a worksheet.
+    ///
+    /// ```
+    /// # let bytes = {
+    /// #     let mut w = excel::write::Workbook::new();
+    /// #     let id = w.add_sheet("S")?;
+    /// #     w.sheet(id).write(0, 0, "Title", None)?.merge(excel::Area::new(0, 0, 0, 2));
+    /// #     w.to_bytes()?
+    /// # };
+    /// let book = excel::Workbook::from_bytes(bytes)?;
+    /// assert_eq!(book.merged_cells("S")?, [excel::Area::new(0, 0, 0, 2)]);
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn merged_cells(&self, sheet: &str) -> Result<Vec<Area>> {
         let part = self.worksheet_part(sheet)?;
         if let Some(xls) = &self.xls {
@@ -332,7 +593,12 @@ impl Workbook {
         merged_cells_of(&part, self.archive.stream(&part)?)
     }
 
-    /// Every table in the workbook.
+    /// Every table in the workbook, sheet by sheet. Always empty for `.xls` and XML Spreadsheet 2003
+    /// files.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Xml`] or [`Error::MissingPart`] if a table's definition is damaged.
     pub fn tables(&self) -> Result<Vec<Table>> {
         let mut out = Vec::new();
         if self.xls.is_some() {
@@ -348,11 +614,20 @@ impl Workbook {
     }
 
     /// A table by name (case-insensitive, as in Excel).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSuchTable`] if there is none.
     pub fn table(&self, name: &str) -> Result<Table> {
         self.tables()?.into_iter().find(|t| t.name.eq_ignore_ascii_case(name)).ok_or_else(|| Error::NoSuchTable(name.to_string()))
     }
 
-    /// A table's cells, header row included, as a grid covering exactly the table.
+    /// A table's cells, header row included, as a grid covering exactly the table, with the table
+    /// itself. Handy with [`Range::deserialize`], whose first row is the headings.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSuchTable`], and the errors of [`range`](Workbook::range).
     pub fn table_range(&self, name: &str) -> Result<(Table, Range<'_>)> {
         let table = self.table(name)?;
         let range = Range::read(self, &table.sheet_part, Some(table.area), false)?;

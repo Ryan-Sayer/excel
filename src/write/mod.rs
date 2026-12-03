@@ -1,5 +1,14 @@
 //! Writing new workbooks.
 //!
+//! [`Workbook`] builds a new `.xlsx`: add sheets with [`Workbook::add_sheet`], write cells into the
+//! [`Worksheet`] it gives back, then [`save`](Workbook::save) or take the [`to_bytes`](Workbook::to_bytes).
+//! Formats ([`Format`]) say how cells look. Tables, formulas, conditional formatting, data validation,
+//! hyperlinks, notes, rich text, pictures and charts are methods on the sheet. The
+//! [writing chapter](crate::guide::writing) of the guide covers each of them.
+//!
+//! This writer starts from nothing. To change a workbook that already exists, use
+//! [`Editor`](crate::Editor).
+//!
 //! ```no_run
 //! use excel::write::{Format, Workbook};
 //! let mut book = Workbook::new();
@@ -8,6 +17,22 @@
 //! book.sheet(sheet).write(0, 0, "Amount", None)?.write(1, 0, 710.49, Some(money))?;
 //! book.sheet(sheet).formula(2, 0, "=SUM(A2:A2)", Some(money), 710.49)?;
 //! book.save("out.xlsx")?;
+//! # Ok::<(), excel::Error>(())
+//! ```
+//!
+//! The same, built in memory and read back:
+//!
+//! ```
+//! use excel::write::{Format, Workbook};
+//!
+//! let mut book = Workbook::new();
+//! let money = book.add_format(Format::new().num_format("#,##0.00"));
+//! let sheet = book.add_sheet("Data")?;
+//! book.sheet(sheet).write(0, 0, "Amount", None)?.write(1, 0, 710.49, Some(money))?;
+//! let bytes = book.to_bytes()?;
+//!
+//! let read = excel::Workbook::from_bytes(bytes)?;
+//! assert_eq!(read.range("Data")?.get(1, 0).as_f64(), Some(710.49));
 //! # Ok::<(), excel::Error>(())
 //! ```
 
@@ -32,11 +57,36 @@ use crate::escape::{escape, escape_into};
 use crate::zip::{Item, NewPart, par_map, write_package};
 use sheet::{Data, Prepared, render_head, render_rows, render_tail};
 
-/// A sheet in the workbook, by position.
+/// A sheet in the workbook, by position, given by [`Workbook::add_sheet`]. Pass it to
+/// [`Workbook::sheet`] to write into the sheet, and to [`Workbook::set_active`] and
+/// [`Workbook::define_sheet_name`]. It only means something to the workbook that made it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SheetId(usize);
 
 /// A workbook being written.
+///
+/// Add sheets, write cells, and save once. Everything is kept in memory until [`save`](Workbook::save)
+/// or [`to_bytes`](Workbook::to_bytes), which build the file (on every core, for big sheets) and
+/// check it against Excel's rules first. A workbook can be written **once**; build another to write
+/// again.
+///
+/// This is the writer. To read a workbook use [`excel::Workbook`](crate::Workbook), and to change an
+/// existing file use [`Editor`](crate::Editor).
+///
+/// ```
+/// use excel::write::{Format, Workbook};
+///
+/// let mut book = Workbook::new();
+/// book.set_title("Sales").set_author("Example Ltd");
+/// let bold = book.add_format(Format::new().bold());
+/// let id = book.add_sheet("Sales")?;
+/// let sheet = book.sheet(id);
+/// sheet.write(0, 0, "Region", Some(bold))?;
+/// sheet.write(1, 0, "North", None)?;
+/// let bytes = book.to_bytes()?;
+/// assert!(bytes.starts_with(b"PK"));
+/// # Ok::<(), excel::Error>(())
+/// ```
 pub struct Workbook {
     sheets: Vec<Worksheet>,
     styles: format::Styles,
@@ -67,7 +117,7 @@ const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relatio
 const CELLS_PER_CHUNK: usize = 40_000;
 
 impl Workbook {
-    /// An empty workbook.
+    /// An empty workbook: no sheets, default format, compression level 6, shared formulas on.
     pub fn new() -> Self {
         Workbook {
             sheets: Vec::new(),
@@ -83,7 +133,24 @@ impl Workbook {
         }
     }
 
-    /// Adds a worksheet at the end.
+    /// Adds a worksheet at the end and gives its [`SheetId`].
+    ///
+    /// The name must be 1 to 31 characters, none of `[ ] : * ? / \`, control characters, and must
+    /// not start or end with an apostrophe. Names are unique ignoring case.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a name that breaks those rules or is already used.
+    ///
+    /// ```
+    /// let mut book = excel::write::Workbook::new();
+    /// let first = book.add_sheet("Summary")?;
+    /// assert!(book.add_sheet("summary").is_err()); // same name, ignoring case
+    /// assert!(book.add_sheet("a/b").is_err()); // `/` is not allowed
+    /// assert!(book.add_sheet(&"x".repeat(32)).is_err()); // too long
+    /// # let _ = first;
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn add_sheet(&mut self, name: &str) -> Result<SheetId> {
         if name.is_empty()
             || name.encode_utf16().count() > 31
@@ -101,46 +168,65 @@ impl Workbook {
         Ok(SheetId(self.sheets.len() - 1))
     }
 
-    /// A sheet to write into.
+    /// The sheet to write into, for an id from [`add_sheet`](Workbook::add_sheet).
+    ///
+    /// # Panics
+    ///
+    /// If the id did not come from this workbook.
     pub fn sheet(&mut self, id: SheetId) -> &mut Worksheet {
         &mut self.sheets[id.0]
     }
 
     /// Registers a format and returns the id cells use. The same format twice gives the same id.
+    /// Limits on font names and number formats are checked when the workbook is saved.
     pub fn add_format(&mut self, format: Format) -> FormatId {
         self.styles.add(format)
     }
 
     /// The format behind an id.
+    ///
+    /// # Panics
+    ///
+    /// If the id did not come from this workbook.
     pub fn format(&self, id: FormatId) -> &Format {
         self.styles.get(id)
     }
 
-    /// Defines a workbook name, such as `PeopleList` → `='Team'!$F$2:$F$26`.
+    /// Defines a workbook name, such as `PeopleList` → `='Team'!$F$2:$F$26` (Formulas, Name Manager).
+    /// `refers_to` is a formula as you would type it, usually a range. Use it in formulas and as the
+    /// source of a [dropdown](DataValidation::list_from). The name is not checked against Excel's naming
+    /// rules.
+    ///
+    /// ```
+    /// let mut book = excel::write::Workbook::new();
+    /// book.add_sheet("Team")?;
+    /// book.define_name("PeopleList", "='Team'!$F$2:$F$26");
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn define_name(&mut self, name: &str, refers_to: &str) -> &mut Self {
         self.names.push((name.to_string(), crate::formula::to_file(refers_to, None).text, None));
         self
     }
 
-    /// Defines a name local to one sheet.
+    /// Defines a name local to one sheet: it is only visible on that sheet.
     pub fn define_sheet_name(&mut self, sheet: SheetId, name: &str, refers_to: &str) -> &mut Self {
         self.names.push((name.to_string(), crate::formula::to_file(refers_to, None).text, Some(sheet.0)));
         self
     }
 
-    /// The sheet that opens first.
+    /// The sheet that opens first. The first sheet, if you never call this.
     pub fn set_active(&mut self, sheet: SheetId) -> &mut Self {
         self.active = sheet.0;
         self
     }
 
-    /// Document title (File › Info).
+    /// Document title (File › Info, Properties).
     pub fn set_title(&mut self, title: &str) -> &mut Self {
         self.title = Some(title.to_string());
         self
     }
 
-    /// Document author.
+    /// Document author (File › Info, Properties).
     pub fn set_author(&mut self, author: &str) -> &mut Self {
         self.author = Some(author.to_string());
         self
@@ -152,7 +238,8 @@ impl Workbook {
         self
     }
 
-    /// Compression level 1 (fastest) to 9 (smallest). Default 6, as Excel.
+    /// Compression level 1 (fastest) to 9 (smallest); anything outside is brought into line. The
+    /// default is 6, as Excel uses.
     pub fn set_compression(&mut self, level: u32) -> &mut Self {
         self.level = level.clamp(1, 9);
         self
@@ -181,14 +268,49 @@ impl Workbook {
         self.styles.check()
     }
 
-    /// Writes the workbook to a file.
+    /// Writes the workbook to a file, replacing it if it exists.
+    ///
+    /// This writes straight to `path`: if the process dies half way you can be left with a partial
+    /// file. A workbook can be written once; see [`to_bytes`](Workbook::to_bytes). If someone may have
+    /// the file open in Excel, check [`is_open_in_excel`](crate::is_open_in_excel) first.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`to_bytes`](Workbook::to_bytes), and [`Error::Io`] if the file cannot be written.
+    ///
+    /// ```no_run
+    /// let mut book = excel::write::Workbook::new();
+    /// book.add_sheet("Data")?;
+    /// book.save("report.xlsx")?;
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn save(&mut self, path: impl AsRef<Path>) -> Result<()> {
         let bytes = self.to_bytes()?;
         std::fs::write(path, bytes)?;
         Ok(())
     }
 
-    /// The workbook as `.xlsx` bytes.
+    /// The workbook as `.xlsx` bytes: for an HTTP response, a database, or a test.
+    ///
+    /// Everything is checked against Excel's rules first, so a problem is an error here and not a
+    /// file Excel has to repair. A workbook with no sheets gets one called `Sheet1`. Writing hands the
+    /// cells over to the file, so a workbook can be written **once**: a second call gives
+    /// [`Error::Unsupported`]. A workbook that was refused can be fixed and written again.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for what Excel would repair the file for: every sheet hidden, two tables
+    /// with one name, overlapping merges, a merge or filter over a table, over-long validation or
+    /// format text, and the like (see the [limits chapter](crate::guide::limits));
+    /// [`Error::Unsupported`] if it was already written or the package would pass 4 GB or 65,535 parts.
+    ///
+    /// ```
+    /// let mut book = excel::write::Workbook::new();
+    /// let bytes = book.to_bytes()?; // no sheets, so it gets "Sheet1"
+    /// assert_eq!(excel::Workbook::from_bytes(bytes)?.sheet_names(), ["Sheet1"]);
+    /// assert!(book.to_bytes().is_err()); // already written
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     pub fn to_bytes(&mut self) -> Result<Vec<u8>> {
         if self.sheets.is_empty() {
             self.add_sheet("Sheet1")?;

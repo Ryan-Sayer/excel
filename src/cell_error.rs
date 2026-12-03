@@ -1,4 +1,9 @@
 //! The errors a cell can hold, such as `#N/A`.
+//!
+//! These are values in a spreadsheet, not Rust errors: a formula that divides by zero shows
+//! `#DIV/0!`, and the cell holds [`CellError::Div0`]. A reader gets one as
+//! [`Value::Error`](crate::Value::Error); a writer writes one with
+//! [`CellValue::Error`](crate::write::CellValue::Error).
 
 use std::fmt;
 use std::str::FromStr;
@@ -51,7 +56,8 @@ pub enum CellError {
 }
 
 impl CellError {
-    /// Every error, in the order of their `u8` codes.
+    /// Every error, in the order of their `u8` codes (`CellError::Null as u8` is 0). Use it to loop
+    /// over all of them.
     pub const ALL: [CellError; 17] = [
         CellError::Null,
         CellError::Div0,
@@ -72,7 +78,7 @@ impl CellError {
         CellError::Python,
     ];
 
-    /// The error as Excel shows it, such as `#N/A`.
+    /// The error as Excel shows it, such as `#N/A`. This is also what `Display` prints.
     pub const fn as_str(self) -> &'static str {
         match self {
             CellError::Null => "#NULL!",
@@ -95,7 +101,14 @@ impl CellError {
         }
     }
 
-    /// The error spelled `text`, or `None` if it isn't one Excel writes.
+    /// The error spelled `text` exactly as Excel writes it (`#N/A`, `#DIV/0!`...), or `None` if it
+    /// isn't one. Case counts and spaces are not trimmed.
+    ///
+    /// ```
+    /// use excel::CellError;
+    /// assert_eq!(CellError::parse("#REF!"), Some(CellError::Ref));
+    /// assert_eq!(CellError::parse("#ref!"), None);
+    /// ```
     pub fn parse(text: &str) -> Option<CellError> {
         CellError::ALL.into_iter().find(|e| e.as_str() == text)
     }

@@ -4,6 +4,26 @@
 //! `_xlfn.XLOOKUP(Table[[#This Row],[Broker]],…)`, `_xlfn.ANCHORARRAY(A6)` and `_xleta.SUM`, or Excel
 //! refuses to open it. [`to_file`] does that translation; [`to_display`] undoes it. [`shift`] moves
 //! relative references, which reading shared formulas needs.
+//!
+//! You rarely call these yourself. The writer and the [`Editor`](crate::Editor) run [`to_file`] on
+//! every formula you give them, and the reader gives you formulas in the stored form for you to turn
+//! back with [`to_display`]. They are public so you can see exactly what will be stored, or translate
+//! formulas yourself.
+//!
+//! None of them parse a formula into a tree or check that it is correct. They split the text into
+//! pieces (strings, quoted sheet names, `[...]` references, names, numbers and punctuation) and rewrite
+//! the pieces they know, so text inside quotes is never touched.
+//!
+//! ```
+//! use excel::formula::{shift, to_display, to_file};
+//!
+//! let stored = to_file("=TEXTJOIN(\", \",TRUE,A1:A3)", None);
+//! assert_eq!(stored.text, "_xlfn.TEXTJOIN(\", \",TRUE,A1:A3)");
+//! assert_eq!(to_display(&stored.text), "=TEXTJOIN(\", \",TRUE,A1:A3)");
+//!
+//! // What a shared formula's neighbour looks like, one row down:
+//! assert_eq!(shift("B2*$C$1", 1, 0), "B3*$C$1");
+//! ```
 
 /// A piece of a formula.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,7 +388,7 @@ fn prev_solid(tokens: &[Token], before: usize) -> Option<usize> {
     (0..before).rev().find(|&j| tokens[j].kind != Kind::Space)
 }
 
-/// A formula translated for the file, and whether its cell must be a dynamic array.
+/// A formula translated for the file, and whether its cell must be a dynamic array. Made by [`to_file`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Translated {
     /// The formula as stored, without the leading `=`.
@@ -380,8 +400,18 @@ pub struct Translated {
 
 /// Translates a formula as typed in Excel into the form the file stores.
 ///
-/// `table` is the table the cell sits in, used to spell out `[@Column]` as
-/// `Table[[#This Row],[Column]]`.
+/// - The leading `=` is dropped.
+/// - Functions Excel added after 2007 get their `_xlfn.` prefix (and `_xlfn._xlws.` for `FILTER`,
+///   `SORT` and the like), in any case you typed them.
+/// - `[@Column]` and `Table[@Column]` become `Table[[#This Row],[Column]]`. `table` is the name of the
+///   table the cell sits in, used for the plain `[@Column]` form; pass `None` outside a table.
+/// - A spill reference `A6#` becomes `_xlfn.ANCHORARRAY(A6)`.
+/// - A function passed by name (`SUM` in `GROUPBY(A:A,B:B,SUM)`) becomes `_xleta.SUM`, and `LET` and
+///   `LAMBDA` parameters get `_xlpm.`.
+/// - Text inside quotes, and a formula already in the stored form, are left alone.
+///
+/// The result's [`dynamic`](Translated::dynamic) flag says whether the formula uses a function that
+/// returns an array, so its cell must be a dynamic array.
 ///
 /// ```
 /// let t = excel::formula::to_file("=XLOOKUP([@Broker],Splits[Broker],Splits[Rate])", Some("Data"));
@@ -510,7 +540,12 @@ pub fn to_file(formula: &str, table: Option<&str>) -> Translated {
     Translated { text: join(&tokens), dynamic }
 }
 
-/// Undoes [`to_file`]'s prefixes, for showing a stored formula the way Excel shows it.
+/// Undoes [`to_file`]'s prefixes, for showing a stored formula the way Excel shows it, with a leading
+/// `=`: `_xlfn.` and `_xlws.` prefixes are removed, and `ANCHORARRAY(A6)` becomes `A6#`.
+///
+/// Table references stay in their long form (`Sales[[#This Row],[Amount]]`, not `[@Amount]`). It works
+/// on the text and does not know about quotes, so a stored formula with `_xlfn.` inside a string
+/// literal loses it there too.
 ///
 /// ```
 /// assert_eq!(excel::formula::to_display("_xlfn.SUM(_xlfn.ANCHORARRAY(A6))"), "=SUM(A6#)");
@@ -622,7 +657,9 @@ fn reference_positions(tokens: &[Token]) -> Vec<usize> {
 
 /// Moves the relative references in a formula by `rows` and `cols`, as Excel does when a formula is
 /// copied (and as shared formulas in the file need). References that would fall off the sheet become
-/// `#REF!`.
+/// `#REF!`. `$`-fixed parts stay put; table references and names are not references to move.
+///
+/// `formula` is in the stored form, without the leading `=`.
 ///
 /// ```
 /// assert_eq!(excel::formula::shift("C2-$B2+SUM(D$1:D2)", 3, 1), "D5-$B5+SUM(E$1:E5)");
@@ -653,6 +690,12 @@ pub fn shift(formula: &str, rows: i64, cols: i64) -> String {
 /// True when the formula has a relative reference, so copying it to another cell changes it.
 /// Formulas without one (only `$`-fixed references, table references, names) read the same in every
 /// cell, which lets the writer store a whole column of them once.
+///
+/// ```
+/// use excel::formula::has_relative_reference;
+/// assert!(has_relative_reference("A1*2"));
+/// assert!(!has_relative_reference("$A$1*2"));
+/// ```
 pub fn has_relative_reference(formula: &str) -> bool {
     let tokens = lex(formula);
     reference_positions(&tokens)
@@ -663,6 +706,13 @@ pub fn has_relative_reference(formula: &str) -> bool {
 /// True when a stored formula may be written once for a whole run of cells (an Excel shared
 /// formula): it reads the same in every cell, so no relative references, and it has no table
 /// references, which Excel refuses in shared formulas (it will not open such a file).
+///
+/// ```
+/// use excel::formula::can_share;
+/// assert!(can_share("$C$8/2"));
+/// assert!(!can_share("A1*2")); // relative
+/// assert!(!can_share("SUM(Sales[Amount])")); // table reference
+/// ```
 pub fn can_share(stored: &str) -> bool {
     !has_relative_reference(stored) && !lex(stored).iter().any(|t| t.kind == Kind::Bracket)
 }

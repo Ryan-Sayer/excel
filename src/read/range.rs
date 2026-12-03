@@ -9,7 +9,33 @@ use super::{Value, Workbook};
 use crate::cell::Area;
 use crate::error::{Error, Result};
 
-/// A rectangle of cells held in memory: 16 bytes a cell, text shared with the workbook.
+/// A rectangle of cells held in memory: about 20 bytes a cell (more with formulas), with text shared
+/// with the workbook. Made by [`Workbook::range`], [`Workbook::range_with_formulas`],
+/// [`Workbook::range_in`] and [`Workbook::table_range`].
+///
+/// Positions are **zero-based sheet coordinates**: [`get`](Range::get) takes the row and column as they
+/// are on the sheet, whatever corner the range starts at, and [`at`](Range::at) counts from the range's
+/// own top-left corner. A `Range` borrows from its [`Workbook`], so keep the workbook alive while you
+/// use it. With the `serde` feature, [`deserialize`](Range::deserialize) turns its rows into your
+/// own types.
+///
+/// ```
+/// use excel::{Value, Workbook};
+/// # let bytes = {
+/// #     let mut w = excel::write::Workbook::new();
+/// #     let id = w.add_sheet("Data")?;
+/// #     w.sheet(id).write(2, 2, "Item", None)?.write(3, 2, "Pen", None)?;
+/// #     w.to_bytes()?
+/// # };
+/// let book = Workbook::from_bytes(bytes)?;
+/// let range = book.range("Data")?;
+///
+/// assert_eq!(range.area().unwrap().name(), "C3:C4"); // where the cells are
+/// assert_eq!(range.get(3, 2), Value::Text("Pen")); // sheet coordinates
+/// assert_eq!(range.at(1, 0), Value::Text("Pen")); // from the range's corner
+/// assert_eq!(range.get(0, 0), Value::Empty); // outside the range
+/// # Ok::<(), excel::Error>(())
+/// ```
 pub struct Range<'wb> {
     workbook: &'wb Workbook,
     area: Option<Area>,
@@ -215,32 +241,36 @@ impl<'wb> Range<'wb> {
         a.contains(row, col).then(|| (row - a.first_row) as usize * a.width() as usize + (col - a.first_col) as usize)
     }
 
-    /// The area covered, in sheet coordinates; `None` for an empty sheet.
+    /// The area covered, in sheet coordinates; `None` for an empty sheet. For a
+    /// [`range`](Workbook::range) this is the smallest rectangle holding every cell with something in
+    /// it; for [`range_in`](Workbook::range_in) it is exactly the area you asked for.
     pub fn area(&self) -> Option<Area> {
         self.area
     }
 
-    /// The number of rows.
+    /// The number of rows (0 for an empty range).
     pub fn height(&self) -> usize {
         self.area.map_or(0, |a| a.height() as usize)
     }
 
-    /// The number of columns.
+    /// The number of columns (0 for an empty range).
     pub fn width(&self) -> usize {
         self.area.map_or(0, |a| a.width() as usize)
     }
 
-    /// True when there are no cells.
+    /// True when the range has no area, because the sheet had nothing in it.
     pub fn is_empty(&self) -> bool {
         self.area.is_none()
     }
 
-    /// The value at a sheet position (zero-based); `Value::Empty` outside the range.
+    /// The value at a sheet position (zero-based row and column); `Value::Empty` for an empty cell or
+    /// a position outside the range.
     pub fn get(&self, row: u32, col: u16) -> Value<'_> {
         self.index(row, col).map_or(Value::Empty, |i| self.workbook.value_of(self.slots[i], &self.text))
     }
 
-    /// The value at a position counted from the range's top-left corner.
+    /// The value at a position counted from the range's top-left corner: `at(0, 0)` is its first
+    /// cell. `Value::Empty` outside the range.
     pub fn at(&self, row: usize, col: usize) -> Value<'_> {
         match self.area {
             Some(a) if row < a.height() as usize && col < a.width() as usize => {
@@ -250,18 +280,21 @@ impl<'wb> Range<'wb> {
         }
     }
 
-    /// The style number at a sheet position.
+    /// The style number of the cell at a sheet position (0, the default style, if there is none).
+    /// [`Workbook::number_format`] turns it into a number format code.
     pub fn style(&self, row: u32, col: u16) -> u32 {
         self.index(row, col).map_or(0, |i| self.styles[i])
     }
 
-    /// The formula at a sheet position, if read with formulas.
+    /// The formula at a sheet position, as the file stores it (no `=`), if the cell has one and the
+    /// range was read with [`Workbook::range_with_formulas`]. Always `None` otherwise.
     pub fn formula(&self, row: u32, col: u16) -> Option<&str> {
         let i = self.index(row, col)?;
         self.formulas.as_ref()?[i].as_deref()
     }
 
     /// Every cell with something in it, as `(row, col, value)` in sheet coordinates, row by row.
+    /// Empty cells are left out.
     pub fn cells(&self) -> impl Iterator<Item = (u32, u16, Value<'_>)> + '_ {
         let a = self.area.unwrap_or(Area::new(0, 0, 0, 0));
         let w = self.width().max(1);
@@ -272,7 +305,8 @@ impl<'wb> Range<'wb> {
             .map(move |(i, s)| (a.first_row + (i / w) as u32, a.first_col + (i % w) as u16, self.workbook.value_of(*s, &self.text)))
     }
 
-    /// Each row as a vector of values, top to bottom.
+    /// Each row as a vector of values, top to bottom, every row as wide as the range. Allocates a
+    /// vector for each row.
     pub fn rows(&self) -> impl Iterator<Item = Vec<Value<'_>>> + '_ {
         let w = self.width();
         (0..self.height()).map(move |r| (0..w).map(|c| self.at(r, c)).collect())

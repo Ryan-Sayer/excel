@@ -94,12 +94,14 @@ pub struct Hyperlink {
 
 impl Hyperlink {
     /// A link outside the workbook: `https://…`, `mailto:someone@example.com`, or a file
-    /// (`file:///C:/Reports/Sales.xlsx`). Excel allows up to 2,079 characters.
+    /// (`file:///C:/Reports/Sales.xlsx`). Excel allows up to 2,079 characters;
+    /// [`Worksheet::hyperlink`] checks it.
     pub fn url(address: &str) -> Self {
         Hyperlink { target: Target::External(address.to_string()), text: None, tip: None }
     }
 
-    /// A link to a place in this workbook: `Rates!A1`, `'Sales 2026'!B2:C9`, or a defined name.
+    /// A link to a place in this workbook: `Rates!A1`, `'Sales 2026'!B2:C9`, or a defined name. Excel
+    /// allows up to 255 characters; [`Worksheet::hyperlink`] checks it. The place is not checked to exist.
     pub fn internal(location: &str) -> Self {
         Hyperlink { target: Target::Internal(location.to_string()), text: None, tip: None }
     }
@@ -180,7 +182,8 @@ pub(crate) fn render_hyperlinks(out: &mut Vec<u8>, links: &[LinkRec], rids: &[Op
 // Notes
 // ---------------------------------------------------------------------------------------------
 
-/// A note on a cell (Excel's yellow box that appears when you point at the cell).
+/// A note on a cell (Excel's yellow box that appears when you point at the cell), for
+/// [`Worksheet::note`]. (Excel calls the threaded kind "comments"; these are the older notes.)
 ///
 /// ```
 /// use excel::write::Note;
@@ -195,7 +198,8 @@ pub struct Note {
 }
 
 impl Note {
-    /// A note with this text. It is hidden until the pointer rests on the cell.
+    /// A note with this text, up to 32,767 characters ([`Worksheet::note`] checks it). It is hidden
+    /// until the pointer rests on the cell.
     pub fn new(text: &str) -> Self {
         Note { text: text.to_string(), author: None, width: 144, height: 79 }
     }
@@ -206,7 +210,8 @@ impl Note {
         self
     }
 
-    /// The size of the box in pixels. The default is 144 by 79, as Excel makes it.
+    /// The size of the box in pixels, kept between 20 and 2,000 each way. The default is 144 by 79, as
+    /// Excel makes it.
     pub fn size(mut self, width: u32, height: u32) -> Self {
         self.width = width.clamp(20, 2000);
         self.height = height.clamp(20, 2000);

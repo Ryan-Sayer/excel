@@ -106,18 +106,22 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Whether a sheet shows in Excel's tab bar.
+/// Whether a sheet shows in Excel's tab bar. A hidden sheet is still read like any other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Visibility {
     /// A normal tab.
     Visible,
-    /// Hidden; Unhide in Excel shows it again.
+    /// Hidden; Unhide in Excel shows it again. The writer makes these with
+    /// [`Worksheet::hide`](crate::write::Worksheet::hide).
     Hidden,
-    /// Hidden so only VBA can show it again.
+    /// Hidden so only VBA can show it again. The crate reads these but cannot write them.
     VeryHidden,
 }
 
-/// What kind of sheet a tab is.
+/// What kind of sheet a tab is. Only a [`Worksheet`](SheetKind::Worksheet) has cells to read; asking
+/// for the rows or range of any other kind gives [`Error::Unsupported`](crate::Error::Unsupported).
+///
+/// The enum is `#[non_exhaustive]`, so keep a `_` arm when you match on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum SheetKind {
@@ -133,7 +137,21 @@ pub enum SheetKind {
     Module,
 }
 
-/// A sheet listed in the workbook.
+/// A sheet listed in the workbook, from [`Workbook::sheets`](crate::Workbook::sheets).
+///
+/// ```
+/// # use excel::write::Workbook as Writer;
+/// # let mut w = Writer::new();
+/// # w.add_sheet("Data")?;
+/// # let bytes = w.to_bytes()?;
+/// let book = excel::Workbook::from_bytes(bytes)?;
+/// for sheet in book.sheets() {
+///     if sheet.is_worksheet() {
+///         println!("{} ({:?})", sheet.name, sheet.visibility);
+///     }
+/// }
+/// # Ok::<(), excel::Error>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct SheetInfo {
     /// The tab name.
@@ -153,12 +171,15 @@ impl SheetInfo {
     }
 }
 
-/// A name defined in the workbook (Formulas › Name Manager).
+/// A name defined in the workbook (Formulas › Name Manager), from
+/// [`Workbook::defined_names`](crate::Workbook::defined_names).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DefinedName {
     /// The name.
     pub name: String,
-    /// What it refers to, as stored (no leading `=`).
+    /// What it refers to, as stored (no leading `=`): usually a range such as `Data!$A$2:$A$9`, but it
+    /// may be any formula. [`formula::to_display`](crate::formula::to_display) undoes the stored
+    /// spelling of newer functions.
     pub formula: String,
     /// The sheet it is local to, if any (an index into the workbook's sheets).
     pub sheet: Option<usize>,

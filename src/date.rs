@@ -1,5 +1,24 @@
 //! Excel stores dates as numbers: days since 30 December 1899 (or 1 January 1904 in workbooks set to
 //! the 1904 system), with the time of day as the fraction. These convert both ways.
+//!
+//! A date in a cell is that number plus a date *format*. Reading gives you
+//! [`Value::Date(serial)`](crate::Value::Date); [`from_serial`] turns it into a calendar date. Writing
+//! goes the other way: [`serial`] or [`serial_time`] make the number for a
+//! [`CellValue::Date`](crate::write::CellValue::Date), and you give the cell a date format.
+//!
+//! ```
+//! use excel::date::{from_serial, serial, serial_time};
+//!
+//! assert_eq!(serial(2026, 11, 1), 46327.0);
+//! assert_eq!(serial_time(2026, 11, 1, 18, 0, 0.0), 46327.75);
+//!
+//! let d = from_serial(46327.75, false); // pass `book.is_1904()` for a real workbook
+//! assert_eq!((d.year, d.month, d.day, d.hour), (2026, 11, 1, 18));
+//! ```
+//!
+//! Excel counts a 29 February 1900 that never existed. These functions copy that, so serials from
+//! 1 March 1900 on (every date you are likely to meet) match what Excel shows. See the
+//! [guide chapter on dates](crate::guide::reading#dates-and-the-1904-system).
 
 /// Days from 1970-01-01 to a civil date (proleptic Gregorian). Howard Hinnant's algorithm.
 pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
@@ -30,6 +49,10 @@ const EPOCH_1904: i64 = -24_107; // 1904-01-01
 
 /// The serial number Excel uses for a date (1900 date system, the default).
 ///
+/// The month is 1 to 12 and the day 1 to 31. They are not checked: a date that does not exist, such
+/// as 31 February, gives the number Excel would give for the day it spills into. Give the cell a date
+/// format, or it shows the number.
+///
 /// ```
 /// assert_eq!(excel::date::serial(2026, 11, 1), 46327.0);
 /// ```
@@ -39,7 +62,12 @@ pub fn serial(year: i32, month: u32, day: u32) -> f64 {
     (if days < 61 { days - 1 } else { days }) as f64
 }
 
-/// The serial number for a date and time of day.
+/// The serial number for a date and time of day, in the 1900 system. `second` may have a fraction.
+///
+/// ```
+/// // 1 November 2026, 08:30
+/// assert_eq!(excel::date::serial_time(2026, 11, 1, 8, 30, 0.0), 46327.0 + 8.5 / 24.0);
+/// ```
 pub fn serial_time(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: f64) -> f64 {
     serial(year, month, day) + (hour as f64 * 3600.0 + minute as f64 * 60.0 + second) / 86_400.0
 }
@@ -63,13 +91,22 @@ pub struct DateTime {
 
 impl DateTime {
     /// The date as `YYYY-MM-DD`.
+    ///
+    /// ```
+    /// assert_eq!(excel::date::from_serial(46327.5, false).ymd(), "2026-11-01");
+    /// ```
     pub fn ymd(&self) -> String {
         format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
     }
 }
 
 /// Turns a serial number back into a date and time. `date1904` is true for workbooks on the 1904
-/// system (`Workbook::is_1904`).
+/// system ([`Workbook::is_1904`](crate::Workbook::is_1904)).
+///
+/// The time is rounded to the millisecond, so `0.99999999` of a day reads as midnight of the next
+/// day. A serial that is NaN, or far outside any date a file holds (beyond plus or minus a billion), is
+/// clamped rather than overflowing. Whether the *cell* is a date is for you to know: any number can be
+/// turned into a date here.
 ///
 /// ```
 /// let d = excel::date::from_serial(46327.5, false);
@@ -122,8 +159,9 @@ pub(crate) fn parse_iso(text: &str) -> Option<f64> {
     Some(value)
 }
 
-/// A serial number as a chrono date and time, to the millisecond. `None` for negative serials and
-/// dates chrono can't hold. Needs the `chrono` feature.
+/// A serial number as a chrono date and time, to the millisecond. `None` for negative serials, NaN,
+/// infinity and dates chrono can't hold. Needs the `chrono` feature. `date1904` is true for workbooks
+/// on the 1904 system ([`Workbook::is_1904`](crate::Workbook::is_1904)).
 ///
 /// ```
 /// # #[cfg(feature = "chrono")] {
@@ -142,7 +180,14 @@ pub fn to_chrono(serial: f64, date1904: bool) -> Option<chrono::NaiveDateTime> {
 }
 
 /// A serial number read as a length of time (Excel's `[h]:mm:ss`), to the millisecond. Needs the
-/// `chrono` feature.
+/// `chrono` feature. `None` for NaN, infinity and lengths too large for chrono. The date system does
+/// not matter for a length.
+///
+/// ```
+/// # #[cfg(feature = "chrono")] {
+/// assert_eq!(excel::date::to_chrono_duration(1.5).unwrap().num_hours(), 36);
+/// # }
+/// ```
 #[cfg(feature = "chrono")]
 pub fn to_chrono_duration(serial: f64) -> Option<chrono::TimeDelta> {
     if !serial.is_finite() {
