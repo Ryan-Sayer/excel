@@ -1,11 +1,17 @@
 # excel
 
+[![crates.io](https://img.shields.io/crates/v/excel.svg)](https://crates.io/crates/excel) [![docs.rs](https://img.shields.io/docsrs/excel)](https://docs.rs/excel)
+
 Read, write and edit Excel workbooks in Rust. Fast, pure Rust, no Office needed.
 
 I built this because I had a 10 MB workbook that a Python script was rebuilding with XlsxWriter, and
 it took 36 seconds every time. In Rust there's calamine for reading and rust_xlsxwriter for writing,
 but nothing could open a workbook someone actually uses, add a few rows, and save it without
 breaking something. So this does all three in one crate: read, write, and edit in place.
+
+```sh
+cargo add excel
+```
 
 ```rust
 use excel::write::{Format, Table, TableColumn, Workbook};
