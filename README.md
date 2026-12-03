@@ -44,11 +44,10 @@ Tested on a real 10 MB workbook with 1.4 million cells (one sheet alone is 134 M
 
 | | excel | the alternative |
 | --- | --- | --- |
-| Read every sheet | 115 ms | calamine: 580 ms |
 | Build and save the whole workbook | 1.4 s | Python XlsxWriter: 36 s |
 | Add rows to a table and save | 0.37 s | nothing else does this |
 
-Every cell it read matched calamine exactly.
+Reading it back, every cell matched calamine exactly.
 
 ## What it does
 
