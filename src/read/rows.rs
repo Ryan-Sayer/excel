@@ -277,30 +277,31 @@ impl<'s> RowParser<'s> {
                     }
                 }
             }
-            let slot = match kind {
-                b"s" => value_raw.and_then(|v| parse_u32(v.trim_ascii())).map_or(Slot::Empty, Slot::Shared),
-                b"str" => match value_raw {
-                    Some(v) => self.keep_text(&unescape_ooxml(unescape(v))),
-                    None => Slot::Empty,
-                },
-                b"inlineStr" => match inline.take() {
-                    Some(s) => self.keep_text(&s),
-                    None => Slot::Empty,
-                },
-                b"b" => {
-                    value_raw.map_or(Slot::Empty, |v| Slot::Bool(v.trim_ascii() == b"1" || v.trim_ascii().eq_ignore_ascii_case(b"true")))
-                }
-                b"e" => value_raw.map_or(Slot::Empty, |v| Slot::Error(std::str::from_utf8(v).map_or(CellError::Value, CellError::from_file))),
-                b"d" => match value_raw.and_then(|v| crate::date::parse_iso(std::str::from_utf8(v).ok()?.trim())) {
-                    Some(serial) => Slot::Date(serial),
-                    None => Slot::Empty,
-                },
-                _ => match value_raw.and_then(|v| std::str::from_utf8(v.trim_ascii()).ok()?.parse::<f64>().ok()) {
-                    Some(n) if self.styles.is_date(style) => Slot::Date(n),
-                    Some(n) => Slot::Number(n),
-                    None => Slot::Empty,
-                },
-            };
+            let slot =
+                match kind {
+                    b"s" => value_raw.and_then(|v| parse_u32(v.trim_ascii())).map_or(Slot::Empty, Slot::Shared),
+                    b"str" => match value_raw {
+                        Some(v) => self.keep_text(&unescape_ooxml(unescape(v))),
+                        None => Slot::Empty,
+                    },
+                    b"inlineStr" => match inline.take() {
+                        Some(s) => self.keep_text(&s),
+                        None => Slot::Empty,
+                    },
+                    b"b" => value_raw
+                        .map_or(Slot::Empty, |v| Slot::Bool(v.trim_ascii() == b"1" || v.trim_ascii().eq_ignore_ascii_case(b"true"))),
+                    b"e" => value_raw
+                        .map_or(Slot::Empty, |v| Slot::Error(std::str::from_utf8(v).map_or(CellError::Value, CellError::from_file))),
+                    b"d" => match value_raw.and_then(|v| crate::date::parse_iso(std::str::from_utf8(v).ok()?.trim())) {
+                        Some(serial) => Slot::Date(serial),
+                        None => Slot::Empty,
+                    },
+                    _ => match value_raw.and_then(|v| std::str::from_utf8(v.trim_ascii()).ok()?.parse::<f64>().ok()) {
+                        Some(n) if self.styles.is_date(style) => Slot::Date(n),
+                        Some(n) => Slot::Number(n),
+                        None => Slot::Empty,
+                    },
+                };
             if slot == Slot::Empty && formula.is_none() && style == 0 {
                 continue;
             }
