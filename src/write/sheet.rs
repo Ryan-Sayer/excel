@@ -9,8 +9,8 @@ use super::image::Image;
 use crate::cell::{Area, MAX_COL, MAX_ROW, push_cell_name, push_u32};
 use crate::cell_error::CellError;
 use crate::error::{Error, Result};
+use crate::escape::{escape_attr_into, escape_into, escape_plain_into};
 use crate::read::format_number;
-use crate::xml::{escape_into, escape_plain_into};
 
 /// Text kept once per sheet, however many cells repeat it.
 #[derive(Default)]
@@ -124,7 +124,7 @@ impl<'a, T: Into<CellValue<'a>>> From<Option<T>> for CellValue<'a> {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct ColInfo {
     pub first: u16,
     pub last: u16,
@@ -326,6 +326,26 @@ impl DataValidation {
         self.dropdown = false;
         self
     }
+
+    /// Excel repairs a file whose rule or messages are longer than it allows: 255 characters for a
+    /// list or formula, 32 for a message title, 255 for a message.
+    pub(crate) fn check(&self) -> Result<()> {
+        let over = |text: &str, max: usize| text.chars().count() > max;
+        // A typed list is stored in quotes, which do not count.
+        let quoted = self.kind == DvKind::List && self.formula1.starts_with('"');
+        let limit = if quoted { 257 } else { 255 };
+        if over(&self.formula1, limit) || self.formula2.as_deref().is_some_and(|f| over(f, 255)) {
+            return Err(Error::Invalid("a data validation list or formula over 255 characters, which Excel cannot store".into()));
+        }
+        for (title, message) in self.error.iter().chain(self.input.iter()) {
+            if over(title, 32) || over(message, 255) {
+                return Err(Error::Invalid(
+                    "a data validation message title over 32 characters or message over 255, which Excel cannot store".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A worksheet in a [`super::Workbook`]. Write cells in any order; rows are sorted when saving.
@@ -410,7 +430,7 @@ impl Worksheet {
             // Empty text is a blank cell (Excel never stores an empty string in a cell).
             CellValue::Text("") => Data::Blank,
             CellValue::Text(s) => {
-                if s.chars().count() > 32_767 {
+                if too_long(s, 32_767) {
                     return Err(Error::Invalid("text over 32,767 characters".into()));
                 }
                 Data::Text(self.texts.id(s))
@@ -441,7 +461,11 @@ impl Worksheet {
         format: Option<FormatId>,
         cached: impl Into<CellValue<'a>>,
     ) -> Result<&mut Self> {
+        check_formula(formula)?;
         let cached = match cached.into() {
+            CellValue::Number(n) | CellValue::Date(n) if !n.is_finite() => {
+                return Err(Error::Invalid(format!("{n} cannot be stored as a formula's result")));
+            }
             CellValue::Number(n) | CellValue::Date(n) => Cached::Number(n),
             CellValue::Text(s) => Cached::Text(self.results.id(s)),
             CellValue::Bool(b) => Cached::Bool(b),
@@ -468,36 +492,50 @@ impl Worksheet {
     /// Writes a formula that always spills as a dynamic array, even if none of its functions is one
     /// Excel marks as returning arrays (`=MMULT(…)`, `=A1:A9*2`).
     pub fn dynamic_formula(&mut self, row: u32, col: u16, formula: &str, format: Option<FormatId>) -> Result<&mut Self> {
+        check_formula(formula)?;
         let id = self.formulas.id(formula);
         self.push(row, col, format, Data::Formula { id, cached: Cached::None, dynamic: true })?;
         Ok(self)
     }
 
-    /// Sets the width (in characters, as Excel's column width box) of columns `first..=last`.
+    /// Sets the width (in characters, as Excel's column width box) of columns `first..=last`. Excel's
+    /// widest column is 255; a width that is not a number is ignored.
     pub fn set_column_width(&mut self, first: u16, last: u16, width: f64) -> &mut Self {
-        self.col_info(first, last).width = Some(width);
+        if width.is_finite() {
+            let width = width.clamp(0.0, 255.0);
+            self.edit_cols(first, last, |c| c.width = Some(width));
+        }
         self
     }
 
     /// Gives columns `first..=last` a format for their empty cells (and cells written without one).
     pub fn set_column_format(&mut self, first: u16, last: u16, format: FormatId) -> &mut Self {
-        self.col_info(first, last).style = Some(format.0);
+        self.edit_cols(first, last, |c| c.style = Some(format.0));
         self
     }
 
     /// Hides columns `first..=last`.
     pub fn hide_columns(&mut self, first: u16, last: u16) -> &mut Self {
-        self.col_info(first, last).hidden = true;
+        self.edit_cols(first, last, |c| c.hidden = true);
         self
     }
 
-    fn col_info(&mut self, first: u16, last: u16) -> &mut ColInfo {
-        let (first, last) = (first.min(last), first.max(last));
-        if let Some(i) = self.cols.iter().position(|c| c.first == first && c.last == last) {
-            return &mut self.cols[i];
+    /// Changes the settings of columns `first..=last` only, splitting any span that sticks out of the
+    /// range so the columns beside it keep what they had. Columns past Excel's last are ignored.
+    fn edit_cols(&mut self, first: u16, last: u16, apply: impl Fn(&mut ColInfo)) {
+        let (first, last) = (first.min(last), first.max(last).min(MAX_COL));
+        if first > last {
+            return;
         }
-        // Split any overlapping spans so each column has one entry.
-        let mut out: Vec<ColInfo> = Vec::new();
+        let mut out: Vec<ColInfo> = Vec::with_capacity(self.cols.len() + 2);
+        let mut touched: Vec<ColInfo> = Vec::new();
+        // The first column of the range no span has covered yet.
+        let mut next = u32::from(first);
+        let gap = |from: u32, to: u32, touched: &mut Vec<ColInfo>| {
+            if from < to {
+                touched.push(ColInfo { first: from as u16, last: (to - 1) as u16, ..Default::default() });
+            }
+        };
         for c in self.cols.drain(..) {
             if c.last < first || c.first > last {
                 out.push(c);
@@ -509,32 +547,36 @@ impl Worksheet {
             if c.last > last {
                 out.push(ColInfo { first: last + 1, ..c.clone() });
             }
-            // the overlapped middle keeps its settings under the new span
-            out.push(ColInfo { first: c.first.max(first), last: c.last.min(last), ..c });
+            let (from, to) = (c.first.max(first), c.last.min(last));
+            gap(next, u32::from(from), &mut touched);
+            touched.push(ColInfo { first: from, last: to, ..c });
+            next = u32::from(to) + 1;
+        }
+        gap(next, u32::from(last) + 1, &mut touched);
+        for mut t in touched {
+            apply(&mut t);
+            out.push(t);
         }
         out.sort_by_key(|c| c.first);
-        // merge the middle pieces into one span covering first..=last
-        let mut merged = ColInfo { first, last, ..Default::default() };
-        out.retain(|c| {
-            if c.first >= first && c.last <= last {
-                merged.width = merged.width.or(c.width);
-                merged.style = merged.style.or(c.style);
-                merged.hidden |= c.hidden;
-                false
-            } else {
-                true
+        // Neighbours with the same settings are one span again.
+        let mut merged: Vec<ColInfo> = Vec::with_capacity(out.len());
+        for c in out {
+            match merged.last_mut() {
+                Some(prev) if prev.last + 1 == c.first && prev.width == c.width && prev.style == c.style && prev.hidden == c.hidden => {
+                    prev.last = c.last;
+                }
+                _ => merged.push(c),
             }
-        });
-        out.push(merged);
-        out.sort_by_key(|c| c.first);
-        self.cols = out;
-        let i = self.cols.iter().position(|c| c.first == first && c.last == last).expect("just added");
-        &mut self.cols[i]
+        }
+        self.cols = merged;
     }
 
     /// Sets a row's height in points.
+    /// Excel's tallest row is 409.5 points; a height that is not a number is ignored.
     pub fn set_row_height(&mut self, row: u32, points: f64) -> &mut Self {
-        self.rows.entry(row).or_default().height = Some(points);
+        if points.is_finite() {
+            self.rows.entry(row).or_default().height = Some(points.clamp(0.0, 409.5));
+        }
         self
     }
 
@@ -583,6 +625,14 @@ impl Worksheet {
     /// Adds a table. Its header row is written from the column headings; calculated columns fill
     /// every data row you leave empty.
     pub fn add_table(&mut self, table: Table) -> Result<&mut Self> {
+        let a = &table.area;
+        if a.first_row > a.last_row || a.first_col > a.last_col || a.last_row > MAX_ROW || a.last_col > MAX_COL {
+            return Err(Error::Invalid(format!("table {} has an area that is back to front or past Excel's last cell", table.name)));
+        }
+        // Excel repairs a table with no row under its headings.
+        if a.first_row == a.last_row {
+            return Err(Error::Invalid(format!("table {} needs at least one row under its headings", table.name)));
+        }
         if table.columns.len() != table.area.width() as usize {
             return Err(Error::Invalid(format!(
                 "table {} covers {} columns but names {}",
@@ -596,6 +646,10 @@ impl Worksheet {
         }
         let mut seen = std::collections::HashSet::new();
         for c in &table.columns {
+            // Excel needs every heading to be text with something in it, at most 255 characters.
+            if c.header.is_empty() || c.header.chars().count() > 255 {
+                return Err(Error::Invalid(format!("table {} has a heading that is empty or over 255 characters", table.name)));
+            }
             if !seen.insert(c.header.to_lowercase()) {
                 return Err(Error::Invalid(format!("table {} has two columns called {:?}", table.name, c.header)));
             }
@@ -656,7 +710,37 @@ fn valid_table_name(name: &str) -> bool {
         return false;
     }
     // Names that read as cell references (A1, R1C1) are not allowed.
-    crate::cell::parse_cell_bytes(name.as_bytes()).is_none() && !matches!(name.to_ascii_uppercase().as_str(), "R" | "C")
+    crate::cell::parse_cell_bytes(name.as_bytes()).is_none() && !reads_as_r1c1(name)
+}
+
+/// Whether a name looks like a row-and-column reference in R1C1 style (`R`, `C`, `R2`, `C3`,
+/// `R1C1`, `RC5`), which Excel refuses as a name.
+pub(crate) fn reads_as_r1c1(name: &str) -> bool {
+    let b = name.as_bytes();
+    let digits = |from: usize| b[from..].iter().take_while(|c| c.is_ascii_digit()).count();
+    match b.first().map(u8::to_ascii_uppercase) {
+        Some(b'R') => {
+            let r = digits(1);
+            let rest = &b[1 + r..];
+            rest.is_empty() || (rest[0].eq_ignore_ascii_case(&b'C') && rest.len() == 1 + digits(1 + r + 1))
+        }
+        Some(b'C') => b.len() == 1 + digits(1),
+        _ => false,
+    }
+}
+
+/// Excel's limit on text in a cell, note or heading is 32,767 UTF-16 code units.
+pub(crate) fn too_long(text: &str, max: usize) -> bool {
+    // A character is at least one byte per code unit, so a short string cannot be too long.
+    text.len() > max && text.encode_utf16().count() > max
+}
+
+/// Excel refuses a formula of more than 8,192 characters.
+fn check_formula(formula: &str) -> Result<()> {
+    if too_long(formula, 8192) {
+        return Err(Error::Invalid("a formula over 8,192 characters, which Excel cannot store".into()));
+    }
+    Ok(())
 }
 
 /// Column width in characters to the value stored (Calibri 11: 7 pixels a digit, 5 of padding).
@@ -680,6 +764,8 @@ pub(crate) struct Prepared {
     pub rich_sst: Vec<u32>,
     /// Local formula number → (stored text, dynamic).
     pub formulas: Vec<(String, bool)>,
+    /// Rows with a height or other setting but no cells, in order.
+    pub empty_rows: Vec<u32>,
     /// For each cell: 0 = plain formula or not a formula, 1 = shared master, 2 = shared child.
     pub roles: Vec<u8>,
     /// Shared group number and, for a master, the area it covers.
@@ -809,11 +895,23 @@ impl Worksheet {
 }
 
 /// Renders cells `range` of the prepared sheet as `<row>` elements.
-pub(crate) fn render_rows(p: &Prepared, results: &Interner, rows: &HashMap<u32, RowInfo>, range: std::ops::Range<usize>) -> Vec<u8> {
+///
+/// `empty` is the sorted rows with a height or other setting but no cells that fall in this part of
+/// the sheet; they are written as empty `<row>` elements in their place.
+pub(crate) fn render_rows(
+    p: &Prepared,
+    results: &Interner,
+    rows: &HashMap<u32, RowInfo>,
+    range: std::ops::Range<usize>,
+    mut empty: &[u32],
+) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(range.len() * 48);
     let mut i = range.start;
     while i < range.end {
         let row = p.cells[i].row;
+        if !empty.is_empty() {
+            empty = render_empty_rows(&mut out, rows, empty, row);
+        }
         out.extend_from_slice(b"<row r=\"");
         push_u32(&mut out, row + 1);
         out.push(b'"');
@@ -827,7 +925,23 @@ pub(crate) fn render_rows(p: &Prepared, results: &Interner, rows: &HashMap<u32, 
         }
         out.extend_from_slice(b"</row>");
     }
+    render_empty_rows(&mut out, rows, empty, u32::MAX);
     out
+}
+
+/// Writes the empty rows before `before` and returns the rest.
+fn render_empty_rows<'a>(out: &mut Vec<u8>, rows: &HashMap<u32, RowInfo>, empty: &'a [u32], before: u32) -> &'a [u32] {
+    let n = empty.partition_point(|&r| r < before);
+    for &row in &empty[..n] {
+        out.extend_from_slice(b"<row r=\"");
+        push_u32(out, row + 1);
+        out.push(b'"');
+        if let Some(info) = rows.get(&row) {
+            row_attrs(out, info);
+        }
+        out.extend_from_slice(b"/>");
+    }
+    &empty[n..]
 }
 
 pub(crate) fn row_attrs(out: &mut Vec<u8>, info: &RowInfo) {
@@ -1088,16 +1202,16 @@ pub(crate) fn render_tail(ws: &Worksheet, p: &Prepared) -> Vec<u8> {
             out.extend_from_slice(b" showInputMessage=\"1\" showErrorMessage=\"1\"");
             if let Some((title, msg)) = &v.error {
                 out.extend_from_slice(b" errorTitle=\"");
-                escape_plain_into(&mut out, title);
+                escape_attr_into(&mut out, title);
                 out.extend_from_slice(b"\" error=\"");
-                escape_plain_into(&mut out, msg);
+                escape_attr_into(&mut out, msg);
                 out.push(b'"');
             }
             if let Some((title, msg)) = &v.input {
                 out.extend_from_slice(b" promptTitle=\"");
-                escape_plain_into(&mut out, title);
+                escape_attr_into(&mut out, title);
                 out.extend_from_slice(b"\" prompt=\"");
-                escape_plain_into(&mut out, msg);
+                escape_attr_into(&mut out, msg);
                 out.push(b'"');
             }
             out.extend_from_slice(format!(" sqref=\"{}\"><formula1>", sqref(&v.areas)).as_bytes());

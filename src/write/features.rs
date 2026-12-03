@@ -4,10 +4,10 @@
 //! list on the worksheet, and the cells themselves are written exactly as before.
 
 use super::format::{Color, Format, FormatId, run_properties_xml};
-use super::sheet::{Data, Worksheet};
-use crate::cell::{Area, MAX_COL, col_name};
+use super::sheet::{Data, Worksheet, too_long};
+use crate::cell::{Area, MAX_COL, MAX_ROW, col_name};
 use crate::error::{Error, Result};
-use crate::xml::{escape, escape_into};
+use crate::escape::{escape, escape_attr_into, escape_into};
 
 /// The style number a link cell carries until the workbook swaps in Excel's blue underlined look.
 pub(crate) const LINK_STYLE: u32 = u32::MAX;
@@ -16,6 +16,8 @@ pub(crate) const LINK_STYLE: u32 = u32::MAX;
 const MAX_URL: usize = 2079;
 /// Excel refuses a link to a place in the workbook longer than this.
 const MAX_LOCATION: usize = 255;
+/// Excel keeps at most this many links on a sheet.
+const MAX_LINKS: usize = 65_530;
 /// Excel's limit on the text in a cell or note.
 const MAX_TEXT: usize = 32_767;
 
@@ -160,13 +162,13 @@ pub(crate) fn render_hyperlinks(out: &mut Vec<u8>, links: &[LinkRec], rids: &[Op
             Some(id) => out.extend_from_slice(format!(" r:id=\"{id}\"").as_bytes()),
             None => {
                 out.extend_from_slice(b" location=\"");
-                out.extend_from_slice(escape(l.link.address()).as_bytes());
+                escape_attr_into(out, l.link.address());
                 out.push(b'"');
             }
         }
         if let Some(tip) = &l.link.tip {
             out.extend_from_slice(b" tooltip=\"");
-            escape_into(out, tip);
+            escape_attr_into(out, tip);
             out.push(b'"');
         }
         out.extend_from_slice(b"/>");
@@ -251,11 +253,19 @@ pub(crate) fn comments_xml(notes: &[NoteRec]) -> Vec<u8> {
     out
 }
 
-/// `xl/drawings/vmlDrawingN.vml`: one hidden box per note. `sheet_no` (from 1) keeps shape numbers
-/// unique across the workbook.
-pub(crate) fn vml_xml(notes: &[NoteRec], sheet_no: usize) -> Vec<u8> {
+/// How many blocks of 1,024 shape numbers a sheet's notes take.
+pub(crate) fn vml_blocks(notes: &[NoteRec]) -> usize {
+    notes.len().div_ceil(1024).max(1)
+}
+
+/// `xl/drawings/vmlDrawingN.vml`: one hidden box per note. Shape numbers come in blocks of 1,024
+/// named in `idmap`; this sheet's notes use blocks `first_block` onward (from 1), so no two shapes in
+/// the workbook share a number, however many notes a sheet has.
+pub(crate) fn vml_xml(notes: &[NoteRec], first_block: usize) -> Vec<u8> {
+    let blocks: Vec<String> = (first_block..first_block + vml_blocks(notes)).map(|b| b.to_string()).collect();
     let mut out = format!(
-        "<xml xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:x=\"urn:schemas-microsoft-com:office:excel\"><o:shapelayout v:ext=\"edit\"><o:idmap v:ext=\"edit\" data=\"{sheet_no}\"/></o:shapelayout><v:shapetype id=\"_x0000_t202\" coordsize=\"21600,21600\" o:spt=\"202\" path=\"m,l,21600r21600,l21600,xe\"><v:stroke joinstyle=\"miter\"/><v:path gradientshapeok=\"t\" o:connecttype=\"rect\"/></v:shapetype>"
+        "<xml xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:x=\"urn:schemas-microsoft-com:office:excel\"><o:shapelayout v:ext=\"edit\"><o:idmap v:ext=\"edit\" data=\"{}\"/></o:shapelayout><v:shapetype id=\"_x0000_t202\" coordsize=\"21600,21600\" o:spt=\"202\" path=\"m,l,21600r21600,l21600,xe\"><v:stroke joinstyle=\"miter\"/><v:path gradientshapeok=\"t\" o:connecttype=\"rect\"/></v:shapetype>",
+        blocks.join(",")
     );
     for (k, n) in notes.iter().enumerate() {
         let (w, h) = (n.note.width, n.note.height);
@@ -270,7 +280,7 @@ pub(crate) fn vml_xml(notes: &[NoteRec], sheet_no: usize) -> Vec<u8> {
         let bottom_row = top_row + total_h / 20;
         out.push_str(&format!(
             "<v:shape id=\"_x0000_s{id}\" type=\"#_x0000_t202\" style=\"position:absolute;margin-left:{ml}pt;margin-top:{mt}pt;width:{wp}pt;height:{hp}pt;z-index:{z};visibility:hidden\" fillcolor=\"#ffffe1\" o:insetmode=\"auto\"><v:fill color2=\"#ffffe1\"/><v:shadow on=\"t\" color=\"black\" obscured=\"t\"/><v:path o:connecttype=\"none\"/><v:textbox style=\"mso-direction-alt:auto\"><div style=\"text-align:left\"></div></v:textbox><x:ClientData ObjectType=\"Note\"><x:MoveWithCells/><x:SizeWithCells/><x:Anchor>{left_col}, 15, {top_row}, {top_off}, {right_col}, {rcoff}, {bottom_row}, {boff}</x:Anchor><x:AutoFill>False</x:AutoFill><x:Row>{row}</x:Row><x:Column>{col}</x:Column></x:ClientData></v:shape>",
-            id = sheet_no * 1024 + k + 1,
+            id = (first_block + k / 1024) * 1024 + k % 1024 + 1,
             ml = left_col * 48,
             mt = n.row * 15,
             wp = f64::from(w) * 0.75,
@@ -354,6 +364,10 @@ impl Worksheet {
         if address.chars().count() > limit {
             return Err(Error::Invalid(format!("a {what} over {limit} characters, which Excel cannot store")));
         }
+        // Excel drops (and repairs the file for) links past this many on one sheet.
+        if self.links.len() >= MAX_LINKS {
+            return Err(Error::Invalid(format!("more than {MAX_LINKS} links on one sheet, which Excel cannot store")));
+        }
         let shown = link.text.clone().unwrap_or_else(|| address.to_string());
         let default_style = format.is_none();
         self.write(row, col, shown.as_str(), Some(format.unwrap_or(FormatId(LINK_STYLE))))?;
@@ -366,7 +380,7 @@ impl Worksheet {
     /// until the pointer rests on the cell, as in Excel.
     pub fn note(&mut self, row: u32, col: u16, note: Note) -> Result<&mut Self> {
         super::sheet::check(row, col)?;
-        if note.text.chars().count() > MAX_TEXT {
+        if too_long(&note.text, MAX_TEXT) {
             return Err(Error::Invalid("a note over 32,767 characters".into()));
         }
         self.notes.push(NoteRec { row, col, note });
@@ -394,7 +408,7 @@ impl Worksheet {
     /// # Ok::<(), excel::Error>(())
     /// ```
     pub fn write_rich(&mut self, row: u32, col: u16, runs: &[(&str, Option<&Format>)], format: Option<FormatId>) -> Result<&mut Self> {
-        let total: usize = runs.iter().map(|(t, _)| t.chars().count()).sum();
+        let total: usize = runs.iter().map(|(t, _)| t.encode_utf16().count()).sum();
         if total > MAX_TEXT {
             return Err(Error::Invalid("text over 32,767 characters".into()));
         }
@@ -408,6 +422,41 @@ impl Worksheet {
         Ok(self)
     }
 
+    /// Refuses merges that overlap each other or a table, and validations whose texts are longer than
+    /// Excel allows.
+    fn finish_merges_and_validations(&mut self) -> Result<()> {
+        if !self.merges.is_empty() {
+            let mut sorted: Vec<Area> = self.merges.clone();
+            sorted.sort_by_key(|m| (m.first_row, m.first_col));
+            // Merges that reach down to the row being looked at.
+            let mut active: Vec<Area> = Vec::new();
+            for m in sorted {
+                if m.first_row > m.last_row || m.first_col > m.last_col || m.last_row > MAX_ROW || m.last_col > MAX_COL {
+                    return Err(Error::Invalid(format!(
+                        "the merge {} on {} is back to front or past Excel's last cell",
+                        m.name(),
+                        self.name
+                    )));
+                }
+                active.retain(|a| a.last_row >= m.first_row);
+                if let Some(a) = active.iter().find(|a| a.first_col <= m.last_col && m.first_col <= a.last_col) {
+                    return Err(Error::Invalid(format!("the merges {} and {} on {} overlap", a.name(), m.name(), self.name)));
+                }
+                if let Some(t) = self.tables.iter().find(|t| {
+                    let a = &t.area;
+                    m.first_row <= a.last_row && a.first_row <= m.last_row && m.first_col <= a.last_col && a.first_col <= m.last_col
+                }) {
+                    return Err(Error::Invalid(format!("the merge {} on {} overlaps table {}", m.name(), self.name, t.name)));
+                }
+                active.push(m);
+            }
+        }
+        for v in &self.validations {
+            v.check()?;
+        }
+        Ok(())
+    }
+
     /// Settles the lists these features keep before saving: one link and one note per cell (the
     /// last wins, in cell order), and no filter over a table.
     pub(crate) fn finish_features(&mut self) -> Result<()> {
@@ -419,6 +468,7 @@ impl Worksheet {
                 }
             }
         }
+        self.finish_merges_and_validations()?;
         if self.links.len() > 1 {
             // Stable, so of two links on a cell the later one stays last.
             self.links.sort_by_key(|l| (l.row, l.col));

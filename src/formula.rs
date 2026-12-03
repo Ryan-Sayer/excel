@@ -189,6 +189,7 @@ const FUTURE: &[(&str, bool, bool)] = &[
     ("DAYS", false, false),
     ("DECIMAL", false, false),
     ("DROP", true, false),
+    ("ENCODEURL", false, false),
     ("ERF.PRECISE", false, false),
     ("ERFC.PRECISE", false, false),
     ("EXPAND", true, false),
@@ -477,7 +478,7 @@ pub fn to_file(formula: &str, table: Option<&str>) -> Translated {
                 dynamic |= dyn_fn;
                 if !tokens[j].text.contains('.') || !tokens[j].text.to_ascii_lowercase().starts_with("_xl") {
                     let prefix = if xlws { "_xlfn._xlws." } else { "_xlfn." };
-                    tokens[j].text = format!("{prefix}{}", tokens[j].text);
+                    tokens[j].text = format!("{prefix}{name}");
                 }
             }
         } else if kind == Kind::Ident {

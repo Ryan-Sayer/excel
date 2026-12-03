@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 
-use crate::xml::escape_plain_into;
+use crate::error::{Error, Result};
+use crate::escape::escape_plain_into;
 
 /// An RGB colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -115,8 +116,12 @@ impl Format {
         self.font_name = Some(name.to_string());
         self
     }
+    /// Excel takes 1 to 409 points; anything outside is brought in line, and a size that is not a
+    /// number is ignored.
     pub fn font_size(mut self, points: f64) -> Self {
-        self.font_size = Some((points * 100.0).round() as u32);
+        if points.is_finite() {
+            self.font_size = Some((points.clamp(1.0, 409.0) * 100.0).round() as u32);
+        }
         self
     }
     pub fn bold(mut self) -> Self {
@@ -254,6 +259,24 @@ impl Styles {
 
     pub fn get(&self, id: FormatId) -> &Format {
         &self.formats[id.0 as usize]
+    }
+
+    /// Excel repairs a file whose font name is empty or over 31 characters or whose number format is
+    /// over 255.
+    pub fn check(&self) -> Result<()> {
+        for f in &self.formats {
+            if let Some(name) = &f.font_name
+                && (name.is_empty() || name.encode_utf16().count() > 31)
+            {
+                return Err(Error::Invalid(format!("{name:?} cannot be a font name (1 to 31 characters)")));
+            }
+            if let Some(code) = &f.num_format
+                && code.encode_utf16().count() > 255
+            {
+                return Err(Error::Invalid("a number format over 255 characters".into()));
+            }
+        }
+        Ok(())
     }
 
     /// styles.xml, with `dxfs` (differential formats for conditional formats and table columns) in order.
@@ -418,7 +441,7 @@ fn font_xml(f: &Format, dxf: bool) -> Vec<u8> {
         }
         let name = f.font_name.as_deref().unwrap_or(DEFAULT_FONT);
         s.push_str("<name val=\"");
-        s.push_str(&crate::xml::escape(name));
+        s.push_str(&crate::escape::escape(name));
         s.push_str("\"/><family val=\"2\"/>");
         if name == DEFAULT_FONT {
             s.push_str("<scheme val=\"minor\"/>");
@@ -455,7 +478,7 @@ pub(crate) fn run_properties_xml(f: &Format) -> String {
     }
     let name = f.font_name.as_deref().unwrap_or(DEFAULT_FONT);
     s.push_str("<rFont val=\"");
-    s.push_str(&crate::xml::escape(name));
+    s.push_str(&crate::escape::escape(name));
     s.push_str("\"/><family val=\"2\"/>");
     if name == DEFAULT_FONT {
         s.push_str("<scheme val=\"minor\"/>");

@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use super::chart::Chart;
 use super::image::Image;
-use crate::xml::escape;
+use crate::escape::escape;
 use crate::zip::NewPart;
 
 /// Pixels to English Metric Units (96 to the inch).

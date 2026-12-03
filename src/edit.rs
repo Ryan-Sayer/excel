@@ -13,9 +13,10 @@ use memchr::memmem;
 
 use crate::cell::{Area, MAX_COL, MAX_ROW, push_cell_name, push_u32};
 use crate::error::{Error, Result};
+use crate::escape::{escape_into, escape_plain_into};
 use crate::package::{WorkbookPart, read_rels, read_workbook};
 use crate::read::{Table, format_number, parse_table};
-use crate::xml::{Event, Reader, escape_into, escape_plain_into, local};
+use crate::xml::{Event, Reader, local};
 use crate::zip::{Archive, Item, NewPart, write_package};
 
 /// A value to put in a cell when editing.

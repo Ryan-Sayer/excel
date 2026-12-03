@@ -296,60 +296,10 @@ pub(crate) fn unescape_ooxml(text: Cow<'_, str>) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Appends text escaped for element content (and for attributes, since quotes are escaped too).
-/// Control characters XML forbids go out as Office's `_xHHHH_`.
-pub(crate) fn escape_into(out: &mut Vec<u8>, text: &str) {
-    let bytes = text.as_bytes();
-    let needs = bytes.iter().any(|&c| matches!(c, b'&' | b'<' | b'>' | b'"' | b'_') || c < 0x20);
-    if !needs {
-        out.extend_from_slice(bytes);
-        return;
-    }
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        match c {
-            b'&' => out.extend_from_slice(b"&amp;"),
-            b'<' => out.extend_from_slice(b"&lt;"),
-            b'>' => out.extend_from_slice(b"&gt;"),
-            b'"' => out.extend_from_slice(b"&quot;"),
-            b'\t' | b'\n' => out.push(c),
-            b'\r' => out.extend_from_slice(b"_x000D_"),
-            b'_' if looks_like_ooxml_escape(&bytes[i..]) => out.extend_from_slice(b"_x005F_"),
-            c if c < 0x20 => out.extend_from_slice(format!("_x{c:04X}_").as_bytes()),
-            _ => out.push(c),
-        }
-        i += 1;
-    }
-}
-
-/// Escapes for an attribute value or element content where `_xHHHH_` must not be applied (formulas,
-/// names, part names).
-pub(crate) fn escape_plain_into(out: &mut Vec<u8>, text: &str) {
-    for &c in text.as_bytes() {
-        match c {
-            b'&' => out.extend_from_slice(b"&amp;"),
-            b'<' => out.extend_from_slice(b"&lt;"),
-            b'>' => out.extend_from_slice(b"&gt;"),
-            b'"' => out.extend_from_slice(b"&quot;"),
-            _ => out.push(c),
-        }
-    }
-}
-
-fn looks_like_ooxml_escape(b: &[u8]) -> bool {
-    b.len() >= 7 && b[1] == b'x' && b[6] == b'_' && b[2..6].iter().all(u8::is_ascii_hexdigit)
-}
-
-pub(crate) fn escape(text: &str) -> String {
-    let mut out = Vec::with_capacity(text.len());
-    escape_plain_into(&mut out, text);
-    String::from_utf8(out).expect("escaping keeps UTF-8")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::escape::escape_into;
 
     #[test]
     fn reads_tags_text_and_attributes_with_angle_brackets() {
