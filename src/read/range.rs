@@ -251,6 +251,17 @@ impl<'wb> Range<'wb> {
         self.formulas.as_ref()?[i].as_deref()
     }
 
+    /// Every cell with something in it, as `(row, col, value)` in sheet coordinates, row by row.
+    pub fn cells(&self) -> impl Iterator<Item = (u32, u16, Value<'_>)> + '_ {
+        let a = self.area.unwrap_or(Area::new(0, 0, 0, 0));
+        let w = self.width().max(1);
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| **s != Slot::Empty)
+            .map(move |(i, s)| (a.first_row + (i / w) as u32, a.first_col + (i % w) as u16, self.workbook.value_of(*s, &self.text)))
+    }
+
     /// Each row as a vector of values, top to bottom.
     pub fn rows(&self) -> impl Iterator<Item = Vec<Value<'_>>> + '_ {
         let w = self.width();

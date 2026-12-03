@@ -43,14 +43,40 @@ editor.save("sales.xlsx")?;
 # Ok::<(), excel::Error>(())
 ```
 
+With the `serde` feature (`cargo add excel -F serde`):
+
+```rust
+#[derive(serde::Deserialize)]
+struct Sale<'a> {
+    #[serde(rename = "Customer")]
+    customer: &'a str,
+    #[serde(rename = "Amount")]
+    amount: f64,
+}
+
+let book = excel::Workbook::open("sales.xlsx")?;
+let range = book.range("Data")?;
+for sale in range.deserialize::<Sale>() {
+    let sale = sale?;
+    println!("{} owes {}", sale.customer, sale.amount);
+}
+# Ok::<(), excel::Error>(())
+```
+
 ## What it does
 
-- **Read** `.xlsx` and `.xlsm`: values, dates, formulas (shared formulas spelled out per cell), tables
-  and named ranges. `Workbook::rows` streams a sheet without loading it all into memory, and
-  `Workbook::range` loads a whole sheet into a grid using every core.
+- **Read** `.xlsx` and `.xlsm`: values, dates, formulas (shared formulas spelled out per cell), tables,
+  named ranges, merged cells and sheet kinds. `Workbook::rows` streams a sheet without loading it all
+  into memory, `Workbook::range` loads a whole sheet into a grid using every core, and
+  `Workbook::range_in` loads just the part you ask for. Open from a path, bytes or any `Read`.
+- **Rows into your own structs** with the `serde` feature: `range.deserialize::<Sale>()` matches
+  fields to the heading row, and `&str` fields borrow straight from the workbook instead of copying.
+  `Row::deserialize` does the same while streaming a sheet too big for memory.
+- **Cell errors are a type**, `CellError`, so you match `CellError::NotAvailable` instead of
+  comparing `"#N/A"` strings. The `chrono` feature turns dates into chrono types.
 - **Read old `.xls` files** (Excel 97 to 2003) through the same `open`, `rows` and `range`. You get
-  values, dates and sheet names. Checked against calamine on 271 real workbooks (937,569 cells), and
-  every value matched.
+  values, dates, merged cells and sheet names. Checked against calamine on 271 real workbooks
+  (937,569 cells), and every value matched.
 - **Write** new workbooks: formats, tables with calculated columns, dynamic-array formulas,
   conditional formatting, data validation, frozen panes and column widths. Big sheets are built and
   compressed on every core.

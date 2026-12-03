@@ -8,9 +8,10 @@ mod cfb;
 
 use std::collections::HashMap;
 
+use crate::cell::Area;
 use crate::cell_error::CellError;
 use crate::error::{Error, Result};
-use crate::package::{SheetInfo, Visibility};
+use crate::package::{SheetInfo, SheetKind, Visibility};
 use crate::read::{RawCell, SharedStrings, Slot, Styles};
 
 pub(crate) use cfb::is_compound;
@@ -33,6 +34,7 @@ const RSTRING: u16 = 0x00D6;
 const BOOLERR: u16 = 0x0205;
 const FORMULA: u16 = 0x0006;
 const STRING: u16 = 0x0207;
+const MERGEDCELLS: u16 = 0x00E5;
 
 /// One row of an `.xls` sheet: its cells in column order.
 pub(crate) struct XlsRow {
@@ -44,6 +46,8 @@ pub(crate) struct XlsRow {
 #[derive(Default)]
 pub(crate) struct XlsSheets {
     pub rows: Vec<Vec<XlsRow>>,
+    /// Each sheet's merged areas.
+    pub merges: Vec<Vec<Area>>,
     pub text: String,
 }
 
@@ -244,7 +248,7 @@ struct Bound {
     name: String,
     offset: usize,
     visibility: Visibility,
-    is_worksheet: bool,
+    kind: SheetKind,
 }
 
 fn parse(stream: &[u8]) -> Result<XlsBook> {
@@ -290,7 +294,13 @@ fn parse(stream: &[u8]) -> Result<XlsBook> {
                     1 => Visibility::Hidden,
                     _ => Visibility::VeryHidden,
                 };
-                bound.push(Bound { name, offset, visibility, is_worksheet: kind == 0 });
+                let kind = match kind {
+                    0 => SheetKind::Worksheet,
+                    1 => SheetKind::Macro,
+                    2 => SheetKind::Chart,
+                    _ => SheetKind::Module,
+                };
+                bound.push(Bound { name, offset, visibility, kind });
             }
             SST => {
                 let mut c = Cursor::new(&rec.parts);
@@ -313,14 +323,17 @@ fn parse(stream: &[u8]) -> Result<XlsBook> {
     let mut data = XlsSheets::default();
     let mut sheets = Vec::with_capacity(bound.len());
     for (i, b) in bound.into_iter().enumerate() {
-        let rows = if b.is_worksheet { read_sheet(stream, b.offset, &styles, &mut data.text)? } else { Vec::new() };
+        let mut merges = Vec::new();
+        let rows =
+            if b.kind == SheetKind::Worksheet { read_sheet(stream, b.offset, &styles, &mut data.text, &mut merges)? } else { Vec::new() };
         data.rows.push(rows);
-        sheets.push(SheetInfo { name: b.name, visibility: b.visibility, part: format!("xls:{i}"), is_worksheet: b.is_worksheet });
+        data.merges.push(merges);
+        sheets.push(SheetInfo { name: b.name, visibility: b.visibility, kind: b.kind, part: format!("xls:{i}") });
     }
     Ok(XlsBook { sheets, data, strings, styles, date1904 })
 }
 
-fn read_sheet(stream: &[u8], start: usize, styles: &Styles, text: &mut String) -> Result<Vec<XlsRow>> {
+fn read_sheet(stream: &[u8], start: usize, styles: &Styles, text: &mut String, merges: &mut Vec<Area>) -> Result<Vec<XlsRow>> {
     let mut found: Vec<(u32, RawCell)> = Vec::new();
     let number = |n: f64, style: u32| if styles.is_date(style) { Slot::Date(n) } else { Slot::Number(n) };
     let push = |found: &mut Vec<(u32, RawCell)>, row: u16, col: u16, style: u16, slot: Slot| {
@@ -399,6 +412,14 @@ fn read_sheet(stream: &[u8], start: usize, styles: &Styles, text: &mut String) -
                     let start = text.len();
                     c.unicode_string(text)?;
                     found[i].1.slot = Slot::Inline(start as u32, (text.len() - start) as u32);
+                }
+            }
+            MERGEDCELLS => {
+                let count = usize::from(u16_of(b, 0)?);
+                for i in 0..count {
+                    let at = 2 + i * 8;
+                    let (r0, r1, c0, c1) = (u16_of(b, at)?, u16_of(b, at + 2)?, u16_of(b, at + 4)?, u16_of(b, at + 6)?);
+                    merges.push(Area::new(u32::from(r0), c0, u32::from(r1), c1));
                 }
             }
             _ => {}

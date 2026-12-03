@@ -120,9 +120,48 @@ pub(crate) fn parse_iso(text: &str) -> Option<f64> {
     Some(value)
 }
 
+/// A serial number as a chrono date and time, to the millisecond. `None` for negative serials and
+/// dates chrono can't hold. Needs the `chrono` feature.
+///
+/// ```
+/// # #[cfg(feature = "chrono")] {
+/// let dt = excel::date::to_chrono(46327.5, false).unwrap();
+/// assert_eq!(dt.to_string(), "2026-11-01 12:00:00");
+/// # }
+/// ```
+#[cfg(feature = "chrono")]
+pub fn to_chrono(serial: f64, date1904: bool) -> Option<chrono::NaiveDateTime> {
+    if !serial.is_finite() || serial < 0.0 {
+        return None;
+    }
+    let d = from_serial(serial, date1904);
+    let ms = (d.second * 1000.0).round() as u32;
+    chrono::NaiveDate::from_ymd_opt(d.year, d.month, d.day)?.and_hms_milli_opt(d.hour, d.minute, ms / 1000, ms % 1000)
+}
+
+/// A serial number read as a length of time (Excel's `[h]:mm:ss`), to the millisecond. Needs the
+/// `chrono` feature.
+#[cfg(feature = "chrono")]
+pub fn to_chrono_duration(serial: f64) -> Option<chrono::TimeDelta> {
+    if !serial.is_finite() {
+        return None;
+    }
+    chrono::TimeDelta::try_milliseconds((serial * 86_400_000.0).round() as i64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "chrono")]
+    #[test]
+    fn chrono_dates() {
+        let dt = to_chrono(46327.25, false).unwrap();
+        assert_eq!(dt.to_string(), "2026-11-01 06:00:00");
+        assert_eq!(to_chrono(0.0, true).unwrap().to_string(), "1904-01-01 00:00:00");
+        assert_eq!(to_chrono(-1.0, false), None);
+        assert_eq!(to_chrono_duration(1.5).unwrap(), chrono::TimeDelta::hours(36));
+    }
 
     #[test]
     fn known_serials() {

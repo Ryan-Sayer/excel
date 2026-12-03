@@ -44,6 +44,14 @@ pub enum Error {
     /// The file is an encrypted (password-protected) workbook, which is not a ZIP package.
     #[error("the workbook is password protected")]
     Encrypted,
+    /// A row couldn't be turned into the type asked for (the `serde` feature).
+    #[error("row {row}: {message}")]
+    Deserialize {
+        /// The row number as Excel shows it (1 is the first row).
+        row: u32,
+        /// What was wrong, naming the column.
+        message: String,
+    },
 }
 
 /// Shorthand for results in this crate.

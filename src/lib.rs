@@ -12,6 +12,8 @@
 pub mod cell;
 mod cell_error;
 pub mod date;
+#[cfg(feature = "serde")]
+pub mod de;
 mod edit;
 mod error;
 pub mod formula;
@@ -26,7 +28,7 @@ pub use cell::Area;
 pub use cell_error::{CellError, ParseCellErrorError};
 pub use edit::{Editor, NewValue, TableAppend};
 pub use error::{Error, Result};
-pub use package::{DefinedName, SheetInfo, Visibility};
+pub use package::{DefinedName, SheetInfo, SheetKind, Visibility};
 pub use read::{Cell, Range, Row, Rows, Table, TableColumn, Value, Workbook};
 
 /// True when Excel has the file open on this computer or through OneDrive: Excel keeps a

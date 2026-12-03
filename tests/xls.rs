@@ -101,6 +101,9 @@ fn workbook_stream(date1904: bool, padding: usize) -> Vec<u8> {
     sheet.extend(rec(0x0006, &[cell(4, 0, 0), 7.5f64.to_le_bytes().to_vec(), vec![0; 6]].concat()));
     sheet.extend(rec(0x0006, &[cell(4, 1, 0), vec![0, 0, 0, 0, 0, 0, 0xFF, 0xFF], vec![0; 6]].concat()));
     sheet.extend(rec(0x0207, &ustr("from a formula")));
+    // Two merged areas: A6:C6 and B8:B9.
+    let merges: Vec<u16> = vec![2, 5, 5, 0, 2, 7, 8, 1, 1];
+    sheet.extend(rec(0x00E5, &merges.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()));
     sheet.extend(rec(0x000A, &[]));
     globals.extend(sheet);
     globals
@@ -203,6 +206,10 @@ fn check(book: &Workbook) {
     assert_eq!(range.area().map(|a| (a.first_row, a.first_col, a.last_row, a.last_col)), Some((0, 0, 4, 2)));
     assert_eq!(book.number_format(1), "dd/mm/yyyy");
     assert!(book.range("Chart1").is_err(), "a chart sheet has no cells");
+    assert_eq!(book.sheets()[1].kind, excel::SheetKind::Chart);
+    assert!(book.sheets()[0].is_worksheet());
+    let merged: Vec<String> = book.merged_cells("Ledger").unwrap().iter().map(|a| a.name()).collect();
+    assert_eq!(merged, ["A6:C6", "B8:B9"]);
 
     // Streaming gives the same rows.
     let mut rows = book.rows("Ledger").unwrap();

@@ -76,6 +76,38 @@ impl<'a> Value<'a> {
     }
 }
 
+/// chrono conversions (the `chrono` feature). These read serials on the 1900 date system, as
+/// [`Value::to_text`] does; for a workbook on the 1904 system ([`Workbook::is_1904`]) use
+/// [`crate::date::to_chrono`] with `true`.
+#[cfg(feature = "chrono")]
+impl Value<'_> {
+    /// A date or number as a date and time.
+    pub fn as_datetime(&self) -> Option<chrono::NaiveDateTime> {
+        match self {
+            Value::Date(n) | Value::Number(n) => crate::date::to_chrono(*n, false),
+            _ => None,
+        }
+    }
+
+    /// A date or number as a date, ignoring any time of day.
+    pub fn as_date(&self) -> Option<chrono::NaiveDate> {
+        self.as_datetime().map(|d| d.date())
+    }
+
+    /// A date or number as a time of day, ignoring the date.
+    pub fn as_time(&self) -> Option<chrono::NaiveTime> {
+        self.as_datetime().map(|d| d.time())
+    }
+
+    /// A date or number as a length of time, as Excel shows it with `[h]:mm:ss`.
+    pub fn as_duration(&self) -> Option<chrono::TimeDelta> {
+        match self {
+            Value::Date(n) | Value::Number(n) => crate::date::to_chrono_duration(*n),
+            _ => None,
+        }
+    }
+}
+
 /// A number written the way Excel stores it: shortest round-trip form, exponent only when huge or tiny.
 pub(crate) fn format_number(n: f64) -> String {
     if n == 0.0 {
@@ -143,6 +175,14 @@ impl Workbook {
     /// Opens an `.xlsx`, `.xlsm` or Excel 97–2003 `.xls` file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::from_bytes(std::fs::read(path)?)
+    }
+
+    /// Reads a workbook from anything that reads: an upload, a network stream, a file you already
+    /// opened. The whole file is read into memory first, which is what makes reading it fast.
+    pub fn from_reader(mut reader: impl std::io::Read) -> Result<Self> {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        Self::from_bytes(bytes)
     }
 
     /// Reads a workbook already in memory.
@@ -217,8 +257,8 @@ impl Workbook {
     /// ```
     pub fn rows(&self, sheet: &str) -> Result<Rows<'_>> {
         let info = self.sheet_info(sheet)?;
-        if !info.is_worksheet {
-            return Err(Error::Unsupported(format!("{sheet:?} is a chart or dialog sheet, not a worksheet")));
+        if !info.is_worksheet() {
+            return Err(Error::Unsupported(format!("{sheet:?} is not a worksheet")));
         }
         self.rows_of_part(&info.part)
     }
@@ -238,8 +278,8 @@ impl Workbook {
 
     fn worksheet_part(&self, sheet: &str) -> Result<String> {
         let info = self.sheet_info(sheet)?;
-        if !info.is_worksheet {
-            return Err(Error::Unsupported(format!("{sheet:?} is a chart or dialog sheet, not a worksheet")));
+        if !info.is_worksheet() {
+            return Err(Error::Unsupported(format!("{sheet:?} is not a worksheet")));
         }
         Ok(info.part.clone())
     }
@@ -252,6 +292,25 @@ impl Workbook {
     /// Reads a whole sheet into a grid, with each cell's formula.
     pub fn range_with_formulas(&self, sheet: &str) -> Result<Range<'_>> {
         Range::read(self, &self.worksheet_part(sheet)?, None, true)
+    }
+
+    /// Reads the cells inside `area` of a sheet into a grid covering exactly that area. Rows outside
+    /// it are skipped as they're read, so this is quicker than reading the whole sheet.
+    pub fn range_in(&self, sheet: &str, area: Area) -> Result<Range<'_>> {
+        Range::read(self, &self.worksheet_part(sheet)?, Some(area), false)
+    }
+
+    /// The merged areas of a sheet (Home › Merge & Center), in the order the file lists them.
+    ///
+    /// Only the top-left cell of a merged area holds a value. This reads the sheet's part again,
+    /// so call it once per sheet rather than once per cell.
+    pub fn merged_cells(&self, sheet: &str) -> Result<Vec<Area>> {
+        let part = self.worksheet_part(sheet)?;
+        if let Some(xls) = &self.xls {
+            let i: usize = part.strip_prefix("xls:").and_then(|i| i.parse().ok()).ok_or_else(|| Error::NoSuchSheet(part.clone()))?;
+            return Ok(xls.merges.get(i).cloned().unwrap_or_default());
+        }
+        merged_cells_of(&part, self.archive.stream(&part)?)
     }
 
     /// Every table in the workbook.
@@ -292,6 +351,57 @@ impl Workbook {
             Slot::Error(e) => Value::Error(e),
         }
     }
+}
+
+/// The `<mergeCell ref="…">` areas of a worksheet part. They come after `</sheetData>`, so the part
+/// is inflated in pieces and only what follows the end of the cell data is kept and parsed: memory
+/// stays small however big the sheet, and cell text can't be mistaken for a merge.
+fn merged_cells_of(part: &str, mut stream: impl std::io::Read) -> Result<Vec<Area>> {
+    const TAG: &[u8] = b"sheetData";
+    // Room for `</x:sheetData>` or `<sheetData/>` to straddle two reads.
+    const OVERLAP: usize = 32;
+    let mut tail: Vec<u8> = Vec::new();
+    let mut past_cells = false;
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = stream.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let from = tail.len().saturating_sub(OVERLAP);
+        tail.extend_from_slice(&buf[..n]);
+        if let Some(at) = memchr::memmem::rfind(&tail[from..], TAG).map(|i| from + i) {
+            // The tag's `<` is a few bytes back (`<`, `</` or `</x:`).
+            let lt = memchr::memrchr(b'<', &tail[at.saturating_sub(8)..at]).map(|i| at.saturating_sub(8) + i);
+            let closing = lt.is_some_and(|i| tail.get(i + 1) == Some(&b'/'));
+            let empty = tail.get(at + TAG.len()) == Some(&b'/');
+            if closing || empty {
+                past_cells = true;
+                tail.drain(..at);
+                continue;
+            }
+        }
+        if !past_cells {
+            tail.drain(..tail.len().saturating_sub(OVERLAP));
+        }
+    }
+    if !past_cells {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut r = Reader::new(&tail);
+    loop {
+        match r.next() {
+            Event::Start(t) | Event::Empty(t) if t.local_name() == b"mergeCell" => {
+                if let Some(text) = t.attr_str(b"ref") {
+                    out.push(Area::parse(&text).map_err(|_| crate::error::xml_error(part, format!("bad merged area {text:?}")))?);
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn parse_table(bytes: &[u8], part: &str, sheet: &SheetInfo) -> Result<Table> {

@@ -12,13 +12,25 @@ categories = ["parser-implementations", "encoding"]
 exclude = ["tests/private/*"]
 
 [dependencies]
+chrono = { version = "0.4.41", default-features = false, optional = true }
 crc32fast = "1.5.0"
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
 memchr = "2.7.4"
+serde = { version = "1.0.219", optional = true }
 thiserror = "2.0.12"
 
 [dev-dependencies]
 calamine = "0.38.0"
+serde = { version = "1.0.219", features = ["derive"] }
+
+[features]
+# Turn rows into your own types with serde: `Range::deserialize`, `Row::deserialize`.
+serde = ["dep:serde"]
+# `Value::as_datetime` and friends, giving chrono types.
+chrono = ["dep:chrono"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints.rust]
 unsafe_code = "forbid"

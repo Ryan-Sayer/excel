@@ -113,6 +113,22 @@ pub enum Visibility {
     VeryHidden,
 }
 
+/// What kind of sheet a tab is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SheetKind {
+    /// A normal sheet of cells.
+    Worksheet,
+    /// A sheet holding one chart and no cells.
+    Chart,
+    /// An Excel 5 dialog sheet.
+    Dialog,
+    /// An Excel 4 macro sheet.
+    Macro,
+    /// A VBA module (only listed in `.xls` files).
+    Module,
+}
+
 /// A sheet listed in the workbook.
 #[derive(Debug, Clone)]
 pub struct SheetInfo {
@@ -120,10 +136,17 @@ pub struct SheetInfo {
     pub name: String,
     /// Whether the tab shows.
     pub visibility: Visibility,
+    /// What kind of sheet it is. Only worksheets have cells to read.
+    pub kind: SheetKind,
     /// The sheet's part, such as `xl/worksheets/sheet1.xml`.
     pub(crate) part: String,
-    /// True for worksheets; chart sheets and dialog sheets have no cells.
-    pub(crate) is_worksheet: bool,
+}
+
+impl SheetInfo {
+    /// True for a worksheet, the only kind with cells.
+    pub fn is_worksheet(&self) -> bool {
+        self.kind == SheetKind::Worksheet
+    }
 }
 
 /// A name defined in the workbook (Formulas › Name Manager).
@@ -178,7 +201,18 @@ pub(crate) fn read_workbook(archive: &Archive) -> Result<WorkbookPart> {
                 let Some(rel) = rel else {
                     return Err(xml_error(&part, format!("sheet {name:?} points at no part")));
                 };
-                sheets.push(SheetInfo { name, visibility, part: rel.target.clone(), is_worksheet: rel.is("worksheet") });
+                let kind = if rel.is("worksheet") {
+                    SheetKind::Worksheet
+                } else if rel.is("chartsheet") {
+                    SheetKind::Chart
+                } else if rel.is("dialogsheet") {
+                    SheetKind::Dialog
+                } else if rel.is("xlMacrosheet") || rel.is("xlIntlMacrosheet") {
+                    SheetKind::Macro
+                } else {
+                    SheetKind::Module
+                };
+                sheets.push(SheetInfo { name, visibility, kind, part: rel.target.clone() });
             }
             Event::Start(t) if t.local_name() == b"definedName" => {
                 let name = t.attr_str(b"name").unwrap_or_default().into_owned();
