@@ -73,10 +73,15 @@ pub enum Error {
     /// cell address ([`cell::parse_cell`](crate::cell::parse_cell)).
     #[error("{0}")]
     Invalid(String),
-    /// The file is a password-protected workbook (an encrypted `.xlsx` or `.xls`), which cannot be
-    /// read yet. See [Password-protected workbooks](crate::guide::passwords).
+    /// The workbook is password protected and no password was given (Excel's own default password,
+    /// which opens "read-only recommended" files, didn't work either). Open it with
+    /// [`Workbook::open_with_password`](crate::Workbook::open_with_password) (the `encryption`
+    /// feature). See [Password-protected workbooks](crate::guide::passwords).
     #[error("the workbook is password protected")]
     Encrypted,
+    /// The password given doesn't open the workbook.
+    #[error("the password is wrong")]
+    WrongPassword,
     /// A row couldn't be turned into the type asked for (the `serde` feature). The message names the
     /// column and the problem, such as `column "Qty": 2.5 is not a whole number`.
     #[error("row {row}: {message}")]

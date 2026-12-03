@@ -22,6 +22,12 @@ Everything since 0.1.1.
 
 ### Added
 
+- **Password-protected workbooks** (the `encryption` feature, on by default): `Workbook::open_with_password`,
+  `Workbook::from_bytes_with_password`, `Editor::open_with_password` (saves without the password)
+  and `excel::decrypt`. Reads Agile and Standard encrypted `.xlsx`/`.xlsm` and RC4 / RC4 CryptoAPI
+  `.xls`; Excel's default `VelvetSweatshop` password is tried automatically. New
+  `Error::WrongPassword`.
+
 #### Reading
 
 - **Sheet kinds.** `SheetInfo::kind` says whether a tab is a worksheet, a chart sheet, a dialog sheet,

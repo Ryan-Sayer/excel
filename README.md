@@ -109,6 +109,12 @@ while let Some(row) = rows.next_row()? {
   exports still save with an `.xls` name (calamine can't open these). Same `open`, `rows` and
   `range`: values, dates, number formats, merged cells and hidden sheets. A CSV or tab-separated file
   saved with an Excel name gets a clear error saying so.
+- **Open password-protected workbooks** (the `encryption` feature, on by default):
+  `Workbook::open_with_password(path, "secret")` reads `.xlsx`, `.xlsm` and `.xls` files locked by
+  Excel 2007 and later, and Excel 97 to 2003 (RC4). A file Excel opens without asking (its built-in
+  `VelvetSweatshop` password) opens with plain `open`. `excel::decrypt` gives you the unlocked file.
+  `Editor::open_with_password` edits one, but saves it **without** the password: writing encrypted
+  files isn't supported. Leave the feature off (`default-features = false`) to drop the crypto crates.
 - **Write** new workbooks: formats, tables with calculated columns, dynamic-array formulas,
   conditional formatting, data validation, frozen panes and column widths, hyperlinks (web, email,
   file, or a place in the workbook), notes, filters on a plain range, rich text with several fonts in
@@ -141,7 +147,7 @@ while let Some(row) = rows.next_row()? {
 ## What it doesn't do (yet)
 
 - `.xlsb` files and Excel 95 `.xls` files
-- Password-protected workbooks (decrypt them first)
+- Writing password-protected workbooks, and the oldest `.xls` lock (XOR obfuscation)
 - Totals rows when adding to a table
 - Formulas and tables from `.xls` files, and editing `.xls`
 - It doesn't calculate formulas. A cell shows the result stored in the file, and Excel recalculates

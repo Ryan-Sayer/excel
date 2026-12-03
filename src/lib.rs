@@ -90,10 +90,11 @@
 //!
 //! # Feature flags
 //!
-//! Both features are off by default.
+//! `encryption` is on by default; `serde` and `chrono` are off.
 //!
 //! | Feature | Adds |
 //! | --- | --- |
+//! | `encryption` (default) | Password-protected workbooks: `Workbook::open_with_password`, `Editor::open_with_password` and `decrypt`; see [the guide](guide::passwords). |
 //! | `serde` | [`Range::deserialize`] and [`Row::deserialize`] turn rows into your own types; see the [`de`] module. |
 //! | `chrono` | [`Value::as_datetime`], [`Value::as_date`], [`Value::as_time`], [`Value::as_duration`], and [`date::to_chrono`]. |
 //!
@@ -115,6 +116,8 @@
 
 pub mod cell;
 mod cell_error;
+#[cfg(feature = "encryption")]
+mod crypto;
 pub mod date;
 #[cfg(feature = "serde")]
 pub mod de;
@@ -132,6 +135,8 @@ mod zip;
 
 pub use cell::Area;
 pub use cell_error::{CellError, ParseCellErrorError};
+#[cfg(feature = "encryption")]
+pub use crypto::decrypt;
 pub use edit::{Editor, NewValue, TableAppend};
 pub use error::{Error, Result};
 pub use package::{DefinedName, SheetInfo, SheetKind, Visibility};

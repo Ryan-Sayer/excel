@@ -65,8 +65,9 @@ new package with the same parts in the same order, and compresses the parts it r
 
 - [`Error::Unsupported`](crate::Error::Unsupported) for an `.xls` file (Excel 97–2003): it can be
   read but not edited. Save it as `.xlsx` in Excel first.
-- [`Error::Encrypted`](crate::Error::Encrypted) for a password-protected workbook; see
-  [Password-protected workbooks](crate::guide::passwords).
+- [`Error::Encrypted`](crate::Error::Encrypted) for a password-protected workbook opened without its
+  password; use [`Editor::open_with_password`](crate::Editor::open_with_password), and note the
+  saved file has no password. See [Password-protected workbooks](crate::guide::passwords).
 - [`Error::Zip`](crate::Error::Zip) and friends for a file that is not a workbook.
 
 [`Editor::tables`](crate::Editor::tables) lists the tables as they are before any edit.

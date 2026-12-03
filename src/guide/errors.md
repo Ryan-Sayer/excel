@@ -39,7 +39,8 @@ assert!(friendly(b"hello".to_vec(), "Data").contains("Cannot read that"));
 | [`NoSuchColumn { table, column }`](crate::Error::NoSuchColumn) | An append named a column the table does not have. | Check the table's [`columns`](crate::Table::columns). Headings match ignoring case. |
 | [`Unsupported`](crate::Error::Unsupported)`(String)` | The request cannot be done safely or is not supported. See the list below. The text says why. | Depends on the text; usually change the request or save the file as `.xlsx`. |
 | [`Invalid`](crate::Error::Invalid)`(String)` | A value breaks one of Excel's rules. See [Limits](crate::guide::limits). The text names the rule. | Fix the value: shorten the text, rename the sheet, give a finite number. |
-| [`Encrypted`](crate::Error::Encrypted) | The file is a password-protected workbook. | See [Password-protected workbooks](crate::guide::passwords). |
+| [`Encrypted`](crate::Error::Encrypted) | The workbook is password protected and no password was given. | Open it with `open_with_password`; see [Password-protected workbooks](crate::guide::passwords). |
+| [`WrongPassword`](crate::Error::WrongPassword) | The password given doesn't open the workbook. | Check the password (it's case sensitive). |
 | [`Deserialize { row, message }`](crate::Error::Deserialize) | A row could not be turned into your type (the `serde` feature). `row` is the row number as Excel shows it; the message names the column. | See [serde chapter](crate::guide::serde#error-messages). |
 
 ### What `Unsupported` covers

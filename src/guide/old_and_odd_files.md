@@ -11,7 +11,7 @@ pick the reader to match:
 | The file starts with | It is | Result |
 | --- | --- | --- |
 | `PK` (a zip file) | `.xlsx` or `.xlsm` | Read as a package. |
-| An OLE compound file header | `.xls` (BIFF8), or a password-protected `.xlsx` | Read as `.xls`, or [`Error::Encrypted`](crate::Error::Encrypted). |
+| An OLE compound file header | `.xls` (BIFF8), or a password-protected `.xlsx` | Read as `.xls`; a password-protected one needs its password (see [Password-protected workbooks](crate::guide::passwords)). |
 | `<?xml` or `<Workbook` with Excel's spreadsheet namespace | XML Spreadsheet 2003 | Read. |
 | Readable text and nothing else | CSV, tab-separated, HTML... | [`Error::Unsupported`](crate::Error::Unsupported), saying so. |
 | Anything else | Not a workbook | [`Error::Zip`](crate::Error::Zip). |
@@ -56,7 +56,8 @@ What you do not get:
   Excel first.
 - **Excel 5.0 and 95 files** (BIFF5): these give `Error::Unsupported` saying so. Only Excel 97–2003
   (BIFF8) is read.
-- **Password-protected `.xls` files**: `Error::Encrypted`.
+- **Password-protected `.xls` files** open with their password (RC4 and RC4 CryptoAPI); see
+  [Password-protected workbooks](crate::guide::passwords).
 
 An `.xls` is read **whole when it is opened** (the format is a single stream of records and rarely
 more than a few megabytes), so `rows` over an `.xls` does not stream, and `range` reads on one core.
@@ -125,7 +126,7 @@ gives an [`Error::Zip`](crate::Error::Zip) instead.
 | Excel 5.0 and 95 `.xls` (BIFF5) | [`Error::Unsupported`](crate::Error::Unsupported): save it as `.xlsx`. |
 | `.ods` (OpenDocument) | [`Error::MissingPart`](crate::Error::MissingPart) for `xl/workbook.xml`: it is a zip package, but not an Office Open XML one. |
 | `.csv`, `.tsv`, `.html` | [`Error::Unsupported`](crate::Error::Unsupported), as above. |
-| Password-protected workbooks | [`Error::Encrypted`](crate::Error::Encrypted); see [Password-protected workbooks](crate::guide::passwords). |
+| Writing password-protected workbooks, XOR-obfuscated `.xls` | Not supported; see [Password-protected workbooks](crate::guide::passwords). |
 | Editing anything but `.xlsx` and `.xlsm` | [`Error::Unsupported`](crate::Error::Unsupported). |
 
 Within an `.xlsx`, the reader handles both the "transitional" and "strict" Office Open XML
