@@ -85,7 +85,7 @@ impl<'wb> Range<'wb> {
                     Value::Number(n) => Slot::Number(n),
                     Value::Date(n) => Slot::Date(n),
                     Value::Bool(b) => Slot::Bool(b),
-                    Value::Error(e) => Slot::Error(super::error_code(e)),
+                    Value::Error(e) => Slot::Error(e),
                     Value::Text(t) => {
                         let start = chunk.text.len() as u32;
                         chunk.text.push_str(t);

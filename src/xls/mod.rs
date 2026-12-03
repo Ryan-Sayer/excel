@@ -8,6 +8,7 @@ mod cfb;
 
 use std::collections::HashMap;
 
+use crate::cell_error::CellError;
 use crate::error::{Error, Result};
 use crate::package::{SheetInfo, Visibility};
 use crate::read::{RawCell, SharedStrings, Slot, Styles};
@@ -224,18 +225,18 @@ fn rk(v: u32) -> f64 {
     if v & 1 != 0 { n / 100.0 } else { n }
 }
 
-/// The index in `ERRORS` of a BIFF error code.
+/// The error for a BIFF error code.
 fn error_slot(code: u8) -> Slot {
     Slot::Error(match code {
-        0x00 => 0,
-        0x07 => 1,
-        0x0F => 2,
-        0x17 => 3,
-        0x1D => 4,
-        0x24 => 5,
-        0x2A => 6,
-        0x2B => 7,
-        _ => 2,
+        0x00 => CellError::Null,
+        0x07 => CellError::Div0,
+        0x0F => CellError::Value,
+        0x17 => CellError::Ref,
+        0x1D => CellError::Name,
+        0x24 => CellError::Num,
+        0x2A => CellError::NotAvailable,
+        0x2B => CellError::GettingData,
+        _ => CellError::Value,
     })
 }
 

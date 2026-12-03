@@ -9,6 +9,7 @@ use memchr::{memchr, memchr3, memmem};
 use super::styles::Styles;
 use super::{Value, Workbook};
 use crate::cell::{parse_cell_bytes, parse_col_prefix};
+use crate::cell_error::CellError;
 use crate::error::{Result, xml_error};
 use crate::xml::{Event, Reader, local, unescape, unescape_ooxml};
 use crate::zip::PartReader;
@@ -25,14 +26,7 @@ pub(crate) enum Slot {
     Shared(u32),
     /// Text kept beside the row: (start, length).
     Inline(u32, u32),
-    Error(u8),
-}
-
-pub(crate) const ERRORS: [&str; 10] =
-    ["#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A", "#GETTING_DATA", "#SPILL!", "#CALC!"];
-
-pub(crate) fn error_code(text: &str) -> u8 {
-    ERRORS.iter().position(|e| *e == text).unwrap_or(2) as u8
+    Error(CellError),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -296,7 +290,7 @@ impl<'s> RowParser<'s> {
                 b"b" => {
                     value_raw.map_or(Slot::Empty, |v| Slot::Bool(v.trim_ascii() == b"1" || v.trim_ascii().eq_ignore_ascii_case(b"true")))
                 }
-                b"e" => value_raw.map_or(Slot::Empty, |v| Slot::Error(error_code(std::str::from_utf8(v).unwrap_or("#VALUE!").trim()))),
+                b"e" => value_raw.map_or(Slot::Empty, |v| Slot::Error(std::str::from_utf8(v).map_or(CellError::Value, CellError::from_file))),
                 b"d" => match value_raw.and_then(|v| crate::date::parse_iso(std::str::from_utf8(v).ok()?.trim())) {
                     Some(serial) => Slot::Date(serial),
                     None => Slot::Empty,

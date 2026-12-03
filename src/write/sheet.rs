@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use super::format::{Format, FormatId};
 use crate::cell::{Area, MAX_COL, MAX_ROW, push_cell_name, push_u32};
+use crate::cell_error::CellError;
 use crate::error::{Error, Result};
 use crate::read::format_number;
 use crate::xml::{escape_into, escape_plain_into};
@@ -35,7 +36,7 @@ pub(crate) enum Cached {
     Number(f64),
     Text(u32),
     Bool(bool),
-    Error(u8),
+    Error(CellError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -44,7 +45,7 @@ pub(crate) enum Data {
     Text(u32),
     Bool(bool),
     Blank,
-    Error(u8),
+    Error(CellError),
     Formula { id: u32, cached: Cached, dynamic: bool },
 }
 
@@ -68,7 +69,7 @@ pub enum CellValue<'a> {
     /// A date or time as an Excel serial number (see [`crate::date::serial`]); give the cell a date format.
     Date(f64),
     /// An error such as `#N/A`.
-    Error(&'a str),
+    Error(CellError),
     /// Nothing, but the cell keeps its format.
     Blank,
 }
@@ -396,7 +397,7 @@ impl Worksheet {
                 Data::Text(self.texts.id(s))
             }
             CellValue::Bool(b) => Data::Bool(b),
-            CellValue::Error(e) => Data::Error(crate::read::error_code(e)),
+            CellValue::Error(e) => Data::Error(e),
             CellValue::Blank => Data::Blank,
         };
         self.push(row, col, format, data)?;
@@ -425,7 +426,7 @@ impl Worksheet {
             CellValue::Number(n) | CellValue::Date(n) => Cached::Number(n),
             CellValue::Text(s) => Cached::Text(self.results.id(s)),
             CellValue::Bool(b) => Cached::Bool(b),
-            CellValue::Error(e) => Cached::Error(crate::read::error_code(e)),
+            CellValue::Error(e) => Cached::Error(e),
             CellValue::Blank => Cached::None,
         };
         let id = self.formulas.id(formula);
@@ -824,7 +825,7 @@ fn render_cell(out: &mut Vec<u8>, p: &Prepared, results: &Interner, i: usize) {
         }
         Data::Error(e) => {
             out.extend_from_slice(b" t=\"e\"><v>");
-            out.extend_from_slice(crate::read::ERRORS[e as usize].as_bytes());
+            out.extend_from_slice(e.as_str().as_bytes());
             out.extend_from_slice(b"</v></c>");
         }
         Data::Blank => out.extend_from_slice(b"/>"),
@@ -884,7 +885,7 @@ fn render_cell(out: &mut Vec<u8>, p: &Prepared, results: &Interner, i: usize) {
                 Cached::Bool(b) => out.extend_from_slice(if b { b"<v>1</v>" } else { b"<v>0</v>" }),
                 Cached::Error(e) => {
                     out.extend_from_slice(b"<v>");
-                    out.extend_from_slice(crate::read::ERRORS[e as usize].as_bytes());
+                    out.extend_from_slice(e.as_str().as_bytes());
                     out.extend_from_slice(b"</v>");
                 }
             }

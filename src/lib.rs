@@ -10,6 +10,7 @@
 //!   every other part of the file byte for byte, so nothing Excel put there is lost.
 
 pub mod cell;
+mod cell_error;
 pub mod date;
 mod edit;
 mod error;
@@ -22,6 +23,7 @@ mod xml;
 mod zip;
 
 pub use cell::Area;
+pub use cell_error::{CellError, ParseCellErrorError};
 pub use edit::{Editor, NewValue, TableAppend};
 pub use error::{Error, Result};
 pub use package::{DefinedName, SheetInfo, Visibility};

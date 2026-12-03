@@ -196,7 +196,7 @@ fn check(book: &Workbook) {
     assert_eq!(range.get(2, 1), Value::Date(45_001.0));
     assert_eq!(range.get(3, 0), Value::Text("inline label"));
     assert_eq!(range.get(3, 1), Value::Bool(true));
-    assert_eq!(range.get(3, 2), Value::Error("#N/A"));
+    assert_eq!(range.get(3, 2), Value::Error(excel::CellError::NotAvailable));
     assert_eq!(range.get(3, 5), Value::Empty);
     assert_eq!(range.get(4, 0), Value::Number(7.5));
     assert_eq!(range.get(4, 1), Value::Text("from a formula"));

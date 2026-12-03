@@ -9,11 +9,12 @@ use std::path::Path;
 
 pub use range::Range;
 pub use rows::{Cell, Row, Rows};
-pub(crate) use rows::{ERRORS, RawCell, Slot, error_code};
+pub(crate) use rows::{RawCell, Slot};
 pub(crate) use strings::SharedStrings;
 pub(crate) use styles::Styles;
 
 use crate::cell::Area;
+use crate::cell_error::CellError;
 use crate::error::{Error, Result};
 use crate::package::{DefinedName, SheetInfo, read_rels, read_workbook};
 use crate::xml::{Event, Reader, local};
@@ -33,7 +34,7 @@ pub enum Value<'a> {
     /// TRUE or FALSE.
     Bool(bool),
     /// An error such as `#N/A`.
-    Error(&'static str),
+    Error(CellError),
 }
 
 impl<'a> Value<'a> {
@@ -70,7 +71,7 @@ impl<'a> Value<'a> {
             }
             Value::Text(s) => s.to_string(),
             Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
-            Value::Error(e) => e.to_string(),
+            Value::Error(e) => e.as_str().to_string(),
         }
     }
 }
@@ -288,7 +289,7 @@ impl Workbook {
             Slot::Bool(b) => Value::Bool(b),
             Slot::Shared(i) => self.strings.get(i).map_or(Value::Empty, Value::Text),
             Slot::Inline(s, l) => Value::Text(&text[s as usize..(s + l) as usize]),
-            Slot::Error(e) => Value::Error(ERRORS[e as usize]),
+            Slot::Error(e) => Value::Error(e),
         }
     }
 }
