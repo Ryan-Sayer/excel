@@ -113,6 +113,9 @@ impl Editor {
 
     /// Edits a workbook held in memory.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        if crate::xls::is_compound(&bytes) && !crate::xls::is_encrypted_package(&bytes) {
+            return Err(Error::Unsupported("an Excel 97–2003 workbook (.xls) can be read but not edited; save it as .xlsx".into()));
+        }
         let archive = Archive::new(bytes)?;
         let wb = read_workbook(&archive)?;
         Ok(Editor { archive, wb, appends: Vec::new(), cells: Vec::new() })

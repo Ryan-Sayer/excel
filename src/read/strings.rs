@@ -62,6 +62,12 @@ impl SharedStrings {
         }
     }
 
+    /// Adds the next string (an `.xls` shared string table is read this way).
+    pub fn push(&mut self, s: &str) {
+        self.text.push_str(s);
+        self.ends.push(self.text.len() as u32);
+    }
+
     pub fn get(&self, index: u32) -> Option<&str> {
         let i = index as usize;
         let end = *self.ends.get(i)? as usize;

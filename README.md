@@ -58,6 +58,11 @@ On a 10 MB workbook with 1.4 million cells (one 134 MB sheet of XML), on a 20-th
 
 Every cell read matched calamine.
 
+Excel 97–2003 `.xls` (BIFF8) workbooks open with the same `Workbook::open` and read through the same
+`rows()` and `range()`: values, dates and sheet names (not formulas or tables; they cannot be edited).
+Checked against calamine on 271 real workbooks, 937,569 cells: every value, sheet name and sheet area
+identical.
+
 ## Rules it follows
 
 - Excel refuses shared formulas that contain table references, so those are always written per cell.
@@ -67,7 +72,7 @@ Every cell read matched calamine.
 - Edited workbooks ask Excel to recalculate on opening (new formula cells have no cached result yet), and
   the calculation chain is dropped for Excel to rebuild.
 
-Not yet: `.xls` (BIFF) and `.xlsb`, password-protected workbooks (decrypt first), charts and images in
+Not yet: Excel 95 `.xls` (BIFF5) and `.xlsb`, password-protected workbooks (decrypt first), charts and images in
 new workbooks, totals rows when appending.
 
 ## License

@@ -1,7 +1,8 @@
 //! Fast, pure-Rust Excel workbooks.
 //!
 //! - [`Workbook`] reads `.xlsx`/`.xlsm`: values, dates, formulas, tables and defined names, streaming
-//!   rows so a huge sheet never sits in memory whole.
+//!   rows so a huge sheet never sits in memory whole. It reads Excel 97–2003 `.xls` (BIFF8) values
+//!   too, through the same rows and ranges.
 //! - [`write::Workbook`] writes new workbooks: styles, tables with calculated columns, dynamic-array
 //!   formulas, conditional formats, data validation. Formulas are written the way Excel shows them;
 //!   the `_xlfn.` spellings the file format needs are added for you.
@@ -16,6 +17,7 @@ pub mod formula;
 mod package;
 mod read;
 pub mod write;
+mod xls;
 mod xml;
 mod zip;
 

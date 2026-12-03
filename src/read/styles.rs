@@ -129,6 +129,11 @@ impl Styles {
                 _ => {}
             }
         }
+        Ok(Self::from_formats(&custom, xf_formats))
+    }
+
+    /// The styles, from the custom number formats and each cell style's format number.
+    pub fn from_formats(custom: &HashMap<u32, String>, xf_formats: Vec<u32>) -> Self {
         let mut styles = Styles::default();
         for id in xf_formats {
             let (code, date) = match custom.get(&id) {
@@ -138,7 +143,7 @@ impl Styles {
             styles.is_date.push(date);
             styles.formats.push(code);
         }
-        Ok(styles)
+        styles
     }
 
     pub fn is_date(&self, style: u32) -> bool {

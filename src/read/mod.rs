@@ -9,15 +9,15 @@ use std::path::Path;
 
 pub use range::Range;
 pub use rows::{Cell, Row, Rows};
-pub(crate) use rows::{ERRORS, Slot, error_code};
+pub(crate) use rows::{ERRORS, RawCell, Slot, error_code};
+pub(crate) use strings::SharedStrings;
+pub(crate) use styles::Styles;
 
 use crate::cell::Area;
 use crate::error::{Error, Result};
 use crate::package::{DefinedName, SheetInfo, read_rels, read_workbook};
 use crate::xml::{Event, Reader, local};
 use crate::zip::Archive;
-use strings::SharedStrings;
-use styles::Styles;
 
 /// What a cell holds.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -134,16 +134,30 @@ pub struct Workbook {
     date1904: bool,
     strings: SharedStrings,
     pub(crate) styles: Styles,
+    /// An `.xls` workbook's rows, read whole when it was opened; `None` for `.xlsx`.
+    pub(crate) xls: Option<crate::xls::XlsSheets>,
 }
 
 impl Workbook {
-    /// Opens an `.xlsx` or `.xlsm` file.
+    /// Opens an `.xlsx`, `.xlsm` or Excel 97–2003 `.xls` file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::from_bytes(std::fs::read(path)?)
     }
 
     /// Reads a workbook already in memory.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        if crate::xls::is_compound(&bytes) {
+            let book = crate::xls::read(&bytes)?;
+            return Ok(Workbook {
+                archive: Archive::empty(),
+                sheets: book.sheets,
+                names: Vec::new(),
+                date1904: book.date1904,
+                strings: book.strings,
+                styles: book.styles,
+                xls: Some(book.data),
+            });
+        }
         let archive = Archive::new(bytes)?;
         let wb = read_workbook(&archive)?;
         let strings = match wb.rels.iter().find(|r| r.is("sharedStrings")) {
@@ -154,7 +168,7 @@ impl Workbook {
             Some(rel) if archive.contains(&rel.target) => Styles::parse(&archive.read(&rel.target)?)?,
             _ => Styles::default(),
         };
-        Ok(Workbook { archive, sheets: wb.sheets, names: wb.names, date1904: wb.date1904, strings, styles })
+        Ok(Workbook { archive, sheets: wb.sheets, names: wb.names, date1904: wb.date1904, strings, styles, xls: None })
     }
 
     /// The sheets in tab order.
@@ -205,10 +219,19 @@ impl Workbook {
         if !info.is_worksheet {
             return Err(Error::Unsupported(format!("{sheet:?} is a chart or dialog sheet, not a worksheet")));
         }
-        Ok(Rows::new(self, info.part.clone(), self.archive.stream(&info.part)?))
+        self.rows_of_part(&info.part)
+    }
+
+    /// True for an Excel 97–2003 workbook (`.xls`).
+    pub fn is_xls(&self) -> bool {
+        self.xls.is_some()
     }
 
     pub(crate) fn rows_of_part(&self, part: &str) -> Result<Rows<'_>> {
+        if self.xls.is_some() {
+            let sheet = part.strip_prefix("xls:").and_then(|i| i.parse().ok()).ok_or_else(|| Error::NoSuchSheet(part.to_string()))?;
+            return Ok(Rows::xls(self, part.to_string(), sheet));
+        }
         Ok(Rows::new(self, part.to_string(), self.archive.stream(part)?))
     }
 
@@ -233,6 +256,10 @@ impl Workbook {
     /// Every table in the workbook.
     pub fn tables(&self) -> Result<Vec<Table>> {
         let mut out = Vec::new();
+        if self.xls.is_some() {
+            // Tables in an .xls are not read.
+            return Ok(out);
+        }
         for sheet in &self.sheets {
             for rel in read_rels(&self.archive, &sheet.part)?.iter().filter(|r| r.is("table") && !r.external) {
                 out.push(parse_table(&self.archive.read(&rel.target)?, &rel.target, sheet)?);

@@ -380,7 +380,10 @@ enum Phase {
 pub struct Rows<'wb> {
     workbook: &'wb Workbook,
     part: String,
-    source: PartReader<'wb>,
+    /// The sheet XML; `None` for an `.xls` sheet, whose rows were read when the workbook was opened.
+    source: Option<PartReader<'wb>>,
+    /// For an `.xls` sheet: which sheet, and the next of its rows.
+    xls: Option<(usize, usize)>,
     buf: Vec<u8>,
     start: usize,
     eof: bool,
@@ -396,13 +399,32 @@ impl<'wb> Rows<'wb> {
         Rows {
             workbook,
             part,
-            source,
+            source: Some(source),
+            xls: None,
             buf: Vec::with_capacity(WINDOW * 2),
             start: 0,
             eof: false,
             phase: Phase::Header,
             row_open: b"<row".to_vec(),
             row_close: b"</row>".to_vec(),
+            parser: RowParser::new(&workbook.styles, Vec::new(), false),
+            dimension: None,
+        }
+    }
+
+    /// The rows of an `.xls` sheet, read when the workbook was opened.
+    pub(crate) fn xls(workbook: &'wb Workbook, part: String, sheet: usize) -> Self {
+        Rows {
+            workbook,
+            part,
+            source: None,
+            xls: Some((sheet, 0)),
+            buf: Vec::new(),
+            start: 0,
+            eof: true,
+            phase: Phase::Done,
+            row_open: Vec::new(),
+            row_close: Vec::new(),
             parser: RowParser::new(&workbook.styles, Vec::new(), false),
             dimension: None,
         }
@@ -442,7 +464,11 @@ impl<'wb> Rows<'wb> {
         self.buf.resize(old + want, 0);
         let mut got = 0;
         while got < want {
-            let n = self.source.read(&mut self.buf[old + got..]).map_err(|e| xml_error(&self.part, e))?;
+            let Some(source) = self.source.as_mut() else {
+                self.eof = true;
+                break;
+            };
+            let n = source.read(&mut self.buf[old + got..]).map_err(|e| xml_error(&self.part, e))?;
             if n == 0 {
                 self.eof = true;
                 break;
@@ -497,6 +523,13 @@ impl<'wb> Rows<'wb> {
 
     /// The next row that has cells or attributes, or `None` at the end of the sheet.
     pub fn next_row(&mut self) -> Result<Option<Row<'_>>> {
+        if let Some((sheet, next)) = self.xls.as_mut() {
+            let workbook = self.workbook;
+            let Some(data) = workbook.xls.as_ref() else { return Ok(None) };
+            let Some(row) = data.rows.get(*sheet).and_then(|rows| rows.get(*next)) else { return Ok(None) };
+            *next += 1;
+            return Ok(Some(Row { index: row.index, cells: &row.cells, text: &data.text, formulas: "", workbook }));
+        }
         if !self.ensure_rows_phase()? {
             return Ok(None);
         }

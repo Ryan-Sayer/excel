@@ -50,6 +50,11 @@ fn u64_at(b: &[u8], at: usize) -> Result<u64> {
 }
 
 impl Archive {
+    /// A package with nothing in it, for a workbook that is not one (`.xls`).
+    pub fn empty() -> Self {
+        Archive { data: Vec::new(), entries: Vec::new(), by_name: HashMap::new() }
+    }
+
     pub fn new(data: Vec<u8>) -> Result<Self> {
         if data.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
             // An OLE compound file: what Excel saves when a workbook has a password to open.
