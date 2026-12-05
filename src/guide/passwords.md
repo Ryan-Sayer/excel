@@ -78,13 +78,56 @@ For an `.xlsx` that is the original zip package. For an `.xls` it is a compound 
 stream is decrypted, which this crate, calamine and Excel all open; other streams in the file
 (document properties and the like) are left out. A file without a password comes back unchanged.
 
+## Saving with a password
+
+[`write::Workbook::save_with_password`](crate::write::Workbook::save_with_password) and
+[`to_bytes_with_password`](crate::write::Workbook::to_bytes_with_password) write a workbook that
+Excel asks a password for:
+
+```rust
+# #[cfg(feature = "encryption")] {
+let mut book = excel::write::Workbook::new();
+let id = book.add_sheet("Data")?;
+book.sheet(id).write(0, 0, "Name", None)?;
+
+let bytes = book.to_bytes_with_password("a made-up password")?;
+// or: book.save_with_password("report.xlsx", "a made-up password")?;
+
+let back = excel::Workbook::from_bytes_with_password(bytes, "a made-up password")?;
+assert_eq!(back.range("Data")?.at(0, 0).to_text(), "Name");
+# }
+# Ok::<(), excel::Error>(())
+```
+
+This is **file encryption** (the "open password"): without the password nobody can read the
+workbook. It is not sheet or workbook protection, which only stops edits in Excel and encrypts
+nothing.
+
+- The file is written the way Excel 2010 and later write it: Agile encryption with AES-256 and
+  SHA-512, 100,000 rounds of password hashing, and the integrity check Excel makes. Fresh random
+  salts and keys come from the operating system for every file, so saving the same workbook twice
+  gives two different files.
+- The password is 1 to 255 characters, any Unicode. An empty or longer password is
+  [`Error::Invalid`](crate::Error::Invalid). (Excel's `VelvetSweatshop` default is for opening
+  files; it is not a way to write one.)
+- Only `.xlsx` and `.xlsm` can be written with a password. Writing an `.xls` with a password is not
+  supported.
+- If you already have the package bytes (a file you made another way), [`excel::encrypt`](crate::encrypt)
+  wraps them. It is the opposite of [`excel::decrypt`](crate::decrypt).
+- The password is not stored in the file, and the crate wipes the keys it makes from memory when it
+  is done with them. It cannot wipe the copy of your password that your own program holds.
+- A lost password cannot be recovered. Keep it somewhere safe.
+
 ## Editing
 
 [`Editor::open_with_password`](crate::Editor::open_with_password) and
 [`Editor::from_bytes_with_password`](crate::Editor::from_bytes_with_password) edit an encrypted
-`.xlsx` like any other, but **the saved file has no password**: writing encrypted workbooks isn't
-supported yet. Put the password back in Excel if the file must stay protected, and be careful where
-you save it in the meantime. (An `.xls` can't be edited, encrypted or not.)
+`.xlsx` like any other. **Plain `save` and `to_bytes` write the result without a password**, and the
+original stays locked on disk. To keep it protected, save with
+[`Editor::save_with_password`](crate::Editor::save_with_password) or
+[`Editor::to_bytes_with_password`](crate::Editor::to_bytes_with_password), giving the same password
+or a new one. The editor does not remember the password it was opened with, so it never re-locks a
+file by surprise. (An `.xls` can't be edited, encrypted or not.)
 
 ## What's supported
 
@@ -96,6 +139,9 @@ you save it in the meantime. (An `.xls` can't be edited, encrypted or not.)
 | `.xls` | RC4 (MD5) | 97 to 2000 | Yes |
 | `.xls` | XOR obfuscation | 95 and older | No: [`Error::Unsupported`](crate::Error::Unsupported) naming it |
 | `.xlsx` | Certificate-based (no password) | | No |
+
+Writing is narrower: only **Agile (AES-256, SHA-512)** `.xlsx` and `.xlsm` files, which every Excel
+from 2010 on opens.
 
 Damaged encryption headers, cut-off files and absurd settings (such as a key-derivation spin count
 over ten million) are errors, never panics or minutes of hashing.
@@ -109,4 +155,5 @@ password, and the crate reads them as usual.
 ## Turning the feature off
 
 With `default-features = false` the password functions don't exist and no crypto crates are
-compiled; an encrypted workbook then always gives [`Error::Encrypted`](crate::Error::Encrypted).
+compiled; an encrypted workbook then always gives [`Error::Encrypted`](crate::Error::Encrypted), and
+the saving functions above do not exist.

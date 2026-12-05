@@ -126,7 +126,7 @@ gives an [`Error::Zip`](crate::Error::Zip) instead.
 | Excel 5.0 and 95 `.xls` (BIFF5) | [`Error::Unsupported`](crate::Error::Unsupported): save it as `.xlsx`. |
 | `.ods` (OpenDocument) | [`Error::MissingPart`](crate::Error::MissingPart) for `xl/workbook.xml`: it is a zip package, but not an Office Open XML one. |
 | `.csv`, `.tsv`, `.html` | [`Error::Unsupported`](crate::Error::Unsupported), as above. |
-| Writing password-protected workbooks, XOR-obfuscated `.xls` | Not supported; see [Password-protected workbooks](crate::guide::passwords). |
+| Writing a password-protected `.xls`, XOR-obfuscated `.xls` | Not supported. Writing a password-protected `.xlsx` or `.xlsm` is (`save_with_password`); see [Password-protected workbooks](crate::guide::passwords). |
 | Editing anything but `.xlsx` and `.xlsm` | [`Error::Unsupported`](crate::Error::Unsupported). |
 
 Within an `.xlsx`, the reader handles both the "transitional" and "strict" Office Open XML

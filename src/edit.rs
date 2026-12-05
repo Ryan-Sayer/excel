@@ -229,15 +229,15 @@ impl Editor {
     /// Opens a password-protected `.xlsx` or `.xlsm` for editing. A workbook with no password opens as
     /// it would with [`Editor::open`].
     ///
-    /// **The edited workbook is saved without a password.** Writing encrypted files is not supported,
-    /// so [`Editor::save`] and [`Editor::to_bytes`] give a plain workbook and the original stays
-    /// locked on disk. Protect the result again yourself if it must stay private.
+    /// **[`Editor::save`] and [`Editor::to_bytes`] write the edited workbook without a password**, and
+    /// the original stays locked on disk. To keep it protected, save with
+    /// [`Editor::save_with_password`] or [`Editor::to_bytes_with_password`].
     #[cfg(feature = "encryption")]
     pub fn open_with_password(path: impl AsRef<Path>, password: &str) -> Result<Self> {
         Self::from_bytes_with_password(std::fs::read(path)?, password)
     }
 
-    /// Edits a password-protected workbook held in memory. The result is saved without a password; see
+    /// Edits a password-protected workbook held in memory. Saved with plain `save` it has no password; see
     /// [`Editor::open_with_password`].
     #[cfg(feature = "encryption")]
     pub fn from_bytes_with_password(bytes: Vec<u8>, password: &str) -> Result<Self> {
@@ -394,6 +394,42 @@ impl Editor {
     /// ```
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         save_atomically(path.as_ref(), &self.to_bytes()?)
+    }
+
+    /// Writes the edited workbook to a file, encrypted so that Excel asks for `password` to open it.
+    /// See [`to_bytes_with_password`](Editor::to_bytes_with_password).
+    ///
+    /// This also puts a password back on a workbook opened with [`Editor::open_with_password`], which
+    /// plain [`save`](Editor::save) writes without one.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`to_bytes_with_password`](Editor::to_bytes_with_password), and [`Error::Io`] if the
+    /// temporary file cannot be written or swapped in.
+    ///
+    /// ```no_run
+    /// let mut editor = excel::Editor::open_with_password("ledger.xlsx", "old password")?;
+    /// editor.set_cell("Ledger", 0, 0, "Updated")?;
+    /// editor.save_with_password("ledger.xlsx", "old password")?;
+    /// # Ok::<(), excel::Error>(())
+    /// ```
+    #[cfg(feature = "encryption")]
+    pub fn save_with_password(&self, path: impl AsRef<Path>, password: &str) -> Result<()> {
+        save_atomically(path.as_ref(), &self.to_bytes_with_password(password)?)
+    }
+
+    /// The edited workbook as bytes, encrypted with a password (Agile encryption, as Excel 2010 and
+    /// later write it). The password is 1 to 255 characters; this is file encryption, not sheet
+    /// protection. Nothing is written anywhere and the editor is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for an empty password or one over 255 characters, and those of
+    /// [`to_bytes`](Editor::to_bytes).
+    #[cfg(feature = "encryption")]
+    pub fn to_bytes_with_password(&self, password: &str) -> Result<Vec<u8>> {
+        crate::crypto::check_password(password)?;
+        crate::crypto::encrypt(&self.to_bytes()?, password)
     }
 
     /// The edited workbook as bytes. Nothing is written anywhere; the editor is unchanged and may be

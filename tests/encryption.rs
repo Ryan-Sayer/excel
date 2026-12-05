@@ -216,3 +216,173 @@ fn garbled_files_never_panic() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Writing password-protected workbooks
+
+const WRITE_PASSWORD: &str = "made-up-write-pw";
+
+/// A small workbook of made-up data.
+fn sample() -> excel::write::Workbook {
+    let mut wb = excel::write::Workbook::new();
+    let id = wb.add_sheet("Data").unwrap();
+    let s = wb.sheet(id);
+    s.write(0, 0, "Name", None).unwrap().write(0, 1, "Amount", None).unwrap();
+    s.write(1, 0, "Alice", None).unwrap().write(1, 1, 12.5, None).unwrap();
+    s.write(2, 0, "Zo\u{eb} \u{65e5}\u{672c}", None).unwrap().write(2, 1, 99.0, None).unwrap();
+    wb
+}
+
+fn check_sample(wb: &Workbook, what: &str) {
+    assert_eq!(wb.sheet_names(), ["Data"], "{what}");
+    let r = wb.range("Data").unwrap();
+    assert_eq!(r.at(0, 0).to_text(), "Name", "{what}");
+    assert_eq!(r.at(1, 0).to_text(), "Alice", "{what}");
+    assert_eq!(r.at(1, 1).to_text(), "12.5", "{what}");
+    assert_eq!(r.at(2, 0).to_text(), "Zo\u{eb} \u{65e5}\u{672c}", "{what}");
+    assert_eq!(r.at(2, 1).to_text(), "99", "{what}");
+}
+
+fn out_path(name: &str) -> String {
+    format!("{}/{name}", env!("CARGO_TARGET_TMPDIR"))
+}
+
+#[test]
+fn a_written_workbook_opens_with_its_password() {
+    let bytes = sample().to_bytes_with_password(WRITE_PASSWORD).unwrap();
+    assert!(bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]), "a compound file");
+    check_sample(&Workbook::from_bytes_with_password(bytes.clone(), WRITE_PASSWORD).unwrap(), "round trip");
+    std::fs::write(out_path("written-agile.xlsx"), &bytes).unwrap(); // for checking by hand in Excel
+
+    // calamine reads the unlocked package too.
+    let plain = excel::decrypt(&bytes, WRITE_PASSWORD).unwrap();
+    assert!(plain.starts_with(b"PK"));
+    let mut cal = calamine::open_workbook_auto_from_rs(Cursor::new(plain)).unwrap();
+    assert_eq!(cal.worksheet_range("Data").unwrap().get((1, 1)), Some(&Data::Float(12.5)));
+}
+
+#[test]
+fn a_written_workbook_without_or_with_the_wrong_password_is_refused() {
+    let bytes = sample().to_bytes_with_password(WRITE_PASSWORD).unwrap();
+    assert!(matches!(Workbook::from_bytes(bytes.clone()).err(), Some(Error::Encrypted)));
+    for wrong in ["Made-up-write-pw", "made-up-write-p", "made-up-write-pw ", "other"] {
+        let err = Workbook::from_bytes_with_password(bytes.clone(), wrong).err().unwrap();
+        assert!(matches!(err, Error::WrongPassword), "{wrong:?}: {err:?}");
+    }
+}
+
+#[test]
+fn save_with_password_writes_a_file() {
+    let path = out_path("saved-with-password.xlsx");
+    sample().save_with_password(&path, WRITE_PASSWORD).unwrap();
+    check_sample(&Workbook::open_with_password(&path, WRITE_PASSWORD).unwrap(), "from a path");
+    assert!(matches!(Workbook::open(&path).err(), Some(Error::Encrypted)));
+}
+
+#[test]
+fn unicode_and_long_passwords_work() {
+    for password in [UNICODE_PASSWORD, "\u{1F600}-emoji", &"x".repeat(255), &"\u{65e5}".repeat(255), "a"] {
+        let bytes = sample().to_bytes_with_password(password).unwrap();
+        check_sample(&Workbook::from_bytes_with_password(bytes, password).unwrap(), password);
+    }
+}
+
+#[test]
+fn bad_passwords_are_refused_before_anything_is_written() {
+    let mut wb = sample();
+    assert!(matches!(wb.to_bytes_with_password("").err(), Some(Error::Invalid(_))));
+    assert!(matches!(wb.to_bytes_with_password(&"x".repeat(256)).err(), Some(Error::Invalid(_))));
+    // The workbook was not used up by the refusals.
+    assert!(wb.to_bytes_with_password(WRITE_PASSWORD).is_ok());
+    assert!(matches!(excel::encrypt(b"PK", "").err(), Some(Error::Invalid(_))));
+}
+
+#[test]
+fn a_large_package_round_trips() {
+    // Several segments of 4,096 bytes, and a compound file with many sectors.
+    let mut wb = excel::write::Workbook::new();
+    let id = wb.add_sheet("Big").unwrap();
+    let s = wb.sheet(id);
+    for r in 0..20_000u32 {
+        s.write(r, 0, &format!("row {r} {}", r * 7919 % 10007), None).unwrap().write(r, 1, f64::from(r) * 1.5, None).unwrap();
+    }
+    let bytes = wb.to_bytes_with_password(WRITE_PASSWORD).unwrap();
+    let back = Workbook::from_bytes_with_password(bytes, WRITE_PASSWORD).unwrap();
+    let r = back.range("Big").unwrap();
+    assert_eq!(r.height(), 20_000);
+    assert_eq!(r.at(19_999, 0).to_text(), format!("row 19999 {}", 19_999u32 * 7919 % 10007));
+    assert_eq!(r.at(19_999, 1).to_text(), "29998.5");
+}
+
+#[test]
+fn each_file_has_its_own_salts_and_keys() {
+    let a = excel::encrypt(&sample().to_bytes().unwrap(), WRITE_PASSWORD).unwrap();
+    let b = excel::encrypt(&sample().to_bytes().unwrap(), WRITE_PASSWORD).unwrap();
+    assert_ne!(a, b);
+    check_sample(&Workbook::from_bytes_with_password(a, WRITE_PASSWORD).unwrap(), "a");
+    check_sample(&Workbook::from_bytes_with_password(b, WRITE_PASSWORD).unwrap(), "b");
+}
+
+/// The bytes of one root stream's data inside a compound file, found by its place in the file.
+fn tamper_package(file: &mut [u8], at_from_end: usize) {
+    // The EncryptedPackage stream is the biggest thing in the file: flip a byte inside the middle
+    // of the data, which is certainly inside it.
+    let n = file.len();
+    file[n / 3 + at_from_end] ^= 0x40;
+}
+
+#[test]
+fn a_changed_package_fails_its_integrity_check() {
+    let bytes = sample().to_bytes_with_password(WRITE_PASSWORD).unwrap();
+    let mut changed = 0;
+    for offset in [0usize, 1, 17, 100] {
+        let mut damaged = bytes.clone();
+        tamper_package(&mut damaged, offset);
+        match Workbook::from_bytes_with_password(damaged.clone(), WRITE_PASSWORD) {
+            Ok(_) => panic!("a damaged package opened (offset {offset})"),
+            Err(e) => {
+                changed += 1;
+                // The password is right, so the error is not WrongPassword.
+                assert!(!matches!(e, Error::WrongPassword), "{e:?}");
+            }
+        }
+    }
+    assert_eq!(changed, 4);
+}
+
+#[test]
+fn a_changed_encrypted_hmac_is_caught() {
+    let bytes = sample().to_bytes_with_password(WRITE_PASSWORD).unwrap();
+    // Corrupt one character of the stored HMAC value inside EncryptionInfo (its base64 text is plain in the file).
+    let key = b"encryptedHmacValue=\"";
+    let at = bytes.windows(key.len()).position(|w| w == key).expect("EncryptionInfo text is in the file") + key.len() + 4;
+    let mut damaged = bytes.clone();
+    damaged[at] = if damaged[at] == b'A' { b'B' } else { b'A' };
+    let err = Workbook::from_bytes_with_password(damaged, WRITE_PASSWORD).err().expect("must not open");
+    assert!(matches!(err, Error::Unsupported(ref m) if m.contains("integrity")), "{err:?}");
+}
+
+#[test]
+fn an_editor_can_save_with_a_password() {
+    // Edit a locked workbook and lock it again, under the same password and under a new one.
+    let mut editor = Editor::from_bytes_with_password(file("agile.xlsx"), PASSWORD).unwrap();
+    editor.set_cell("Sales", 1, 1, 77.25).unwrap();
+    let again = editor.to_bytes_with_password(PASSWORD).unwrap();
+    let wb = Workbook::from_bytes_with_password(again.clone(), PASSWORD).unwrap();
+    assert_eq!(wb.range("Sales").unwrap().at(1, 1).to_text(), "77.25");
+    assert_eq!(wb.range("Second").unwrap().height(), 401);
+    assert!(matches!(Workbook::from_bytes(again).err(), Some(Error::Encrypted)));
+
+    let path = out_path("edited-and-locked.xlsx");
+    editor.save_with_password(&path, "a new made-up password").unwrap();
+    assert!(Workbook::open_with_password(&path, "a new made-up password").is_ok());
+    assert!(matches!(Workbook::open_with_password(&path, PASSWORD).err(), Some(Error::WrongPassword)));
+    assert!(matches!(editor.to_bytes_with_password("").err(), Some(Error::Invalid(_))));
+}
+
+#[test]
+fn an_xlsm_keeps_its_macros_through_encryption() {
+    let plain = excel::decrypt(&file("agile.xlsm"), PASSWORD).unwrap();
+    let locked = excel::encrypt(&plain, "xlsm made-up").unwrap();
+    assert_eq!(excel::decrypt(&locked, "xlsm made-up").unwrap(), plain);
+}

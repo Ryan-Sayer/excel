@@ -288,6 +288,53 @@ impl Workbook {
         crate::edit::save_atomically(path.as_ref(), &self.to_bytes()?)
     }
 
+    /// Writes the workbook to a file, encrypted so that Excel asks for `password` to open it. See
+    /// [`to_bytes_with_password`](Workbook::to_bytes_with_password).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`to_bytes_with_password`](Workbook::to_bytes_with_password), and [`Error::Io`] if the
+    /// file cannot be written.
+    ///
+    /// ```no_run
+    /// let mut book = excel::write::Workbook::new();
+    /// book.add_sheet("Data")?;
+    /// book.save_with_password("report.xlsx", "a password")?;
+    /// # Ok::<(), excel::Error>(())
+    /// ```
+    #[cfg(feature = "encryption")]
+    pub fn save_with_password(&mut self, path: impl AsRef<Path>, password: &str) -> Result<()> {
+        crate::edit::save_atomically(path.as_ref(), &self.to_bytes_with_password(password)?)
+    }
+
+    /// The workbook as `.xlsx` bytes encrypted with a password (the Agile scheme of Excel 2010 and
+    /// later: AES-256, SHA-512). Excel and this crate's
+    /// [`Workbook::from_bytes_with_password`](crate::Workbook::from_bytes_with_password) open it with
+    /// the password. This is file encryption, not sheet protection.
+    ///
+    /// The password is 1 to 255 characters. Like [`to_bytes`](Workbook::to_bytes), a workbook can be
+    /// written once.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for an empty password or one over 255 characters, and those of
+    /// [`to_bytes`](Workbook::to_bytes).
+    ///
+    /// ```
+    /// let mut book = excel::write::Workbook::new();
+    /// book.add_sheet("Data")?;
+    /// let bytes = book.to_bytes_with_password("a password")?;
+    /// let back = excel::Workbook::from_bytes_with_password(bytes, "a password")?;
+    /// assert_eq!(back.sheet_names(), ["Data"]);
+    /// # Ok::<(), excel::Error>(())
+    /// ```
+    #[cfg(feature = "encryption")]
+    pub fn to_bytes_with_password(&mut self, password: &str) -> Result<Vec<u8>> {
+        // Refuse a bad password before the workbook is used up by writing it.
+        crate::crypto::check_password(password)?;
+        crate::crypto::encrypt(&self.to_bytes()?, password)
+    }
+
     /// Writes the workbook to a file in the given format, replacing it if it exists. See
     /// [`to_bytes_as`](Workbook::to_bytes_as).
     ///

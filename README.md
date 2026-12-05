@@ -113,8 +113,12 @@ while let Some(row) = rows.next_row()? {
   `Workbook::open_with_password(path, "secret")` reads `.xlsx`, `.xlsm` and `.xls` files locked by
   Excel 2007 and later, and Excel 97 to 2003 (RC4). A file Excel opens without asking (its built-in
   `VelvetSweatshop` password) opens with plain `open`. `excel::decrypt` gives you the unlocked file.
-  `Editor::open_with_password` edits one, but saves it **without** the password: writing encrypted
-  files isn't supported. Leave the feature off (`default-features = false`) to drop the crypto crates.
+  `Editor::open_with_password` edits one; plain `save` writes it **without** the password.
+  Leave the feature off (`default-features = false`) to drop the crypto crates.
+- **Save with a password**: `Workbook::save_with_password(path, "secret")` (and `to_bytes_with_password`,
+  `Editor::save_with_password`, `excel::encrypt`) writes an `.xlsx` or `.xlsm` that Excel 2010 and later
+  ask a password for (Agile encryption, AES-256). This is file encryption, the open password; it is not
+  sheet or workbook protection.
 - **Write** new workbooks: formats, tables with calculated columns, dynamic-array formulas,
   conditional formatting, data validation, frozen panes and column widths, hyperlinks (web, email,
   file, or a place in the workbook), notes, filters on a plain range, rich text with several fonts in
@@ -147,7 +151,7 @@ while let Some(row) = rows.next_row()? {
 ## What it doesn't do (yet)
 
 - `.xlsb` files and Excel 95 `.xls` files
-- Writing password-protected workbooks, and the oldest `.xls` lock (XOR obfuscation)
+- Writing a password-protected `.xls`, and the oldest `.xls` lock (XOR obfuscation)
 - Totals rows when adding to a table
 - Formulas and tables from `.xls` files, and editing `.xls`
 - It doesn't calculate formulas. A cell shows the result stored in the file, and Excel recalculates

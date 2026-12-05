@@ -1,14 +1,20 @@
-//! Opening password-protected workbooks.
+//! Opening and writing password-protected workbooks.
 //!
 //! An encrypted `.xlsx` is a compound file holding an `EncryptionInfo` and an `EncryptedPackage` stream
 //! (see [`ooxml`]); an encrypted `.xls` keeps its `Workbook` stream and says how it was locked in a
 //! `FILEPASS` record (see [`biff`]). Either way the work is the same: check the password against the
-//! verifier in the file, then decrypt. The ciphers and hashes come from the RustCrypto crates.
+//! verifier in the file, then decrypt. Writing ([`agile_write`]) goes the other way, in the Agile scheme
+//! only. The ciphers and hashes come from the RustCrypto crates.
 
+mod agile_write;
 pub(crate) mod biff;
+mod cfbtree;
 mod cfbwrite;
 mod hash;
 pub(crate) mod ooxml;
+
+pub(crate) use agile_write::check_password;
+pub use agile_write::encrypt;
 
 use crate::error::{Error, Result};
 use crate::xls::cfb::{self, Compound};

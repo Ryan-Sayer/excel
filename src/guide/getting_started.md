@@ -18,7 +18,7 @@ The crate needs Rust 1.88 or newer and uses the 2024 edition.
 
 | Feature | What it adds | Chapter |
 | --- | --- | --- |
-| `encryption` (default) | `open_with_password` and `excel::decrypt`: password-protected workbooks. Turn it off with `default-features = false` to leave the crypto crates out. | [Password-protected workbooks](crate::guide::passwords) |
+| `encryption` (default) | `open_with_password`, `save_with_password`, `excel::decrypt` and `excel::encrypt`: password-protected workbooks. Turn it off with `default-features = false` to leave the crypto crates out. | [Password-protected workbooks](crate::guide::passwords) |
 | `serde` | `Range::deserialize` and `Row::deserialize`: rows into your own types. | [serde chapter](crate::guide::serde) |
 | `chrono` | `Value::as_datetime`, `as_date`, `as_time`, `as_duration`, and `date::to_chrono`. | [chrono dates](crate::guide::chrono_dates) |
 
