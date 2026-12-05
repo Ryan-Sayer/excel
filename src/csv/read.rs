@@ -113,5 +113,5 @@ fn book_from_text(text: &str, options: &CsvOptions, sheet_name: &str) -> Result<
     data.merges.push(Vec::new());
     let sheets =
         vec![SheetInfo { name: sheet_name.to_string(), visibility: Visibility::Visible, kind: SheetKind::Worksheet, part: "xls:0".into() }];
-    Ok(XlsBook { sheets, data, strings: SharedStrings::default(), styles: Styles::default(), date1904: false })
+    Ok(XlsBook { sheets, data, strings: SharedStrings::default(), styles: Styles::default(), date1904: false, names: Vec::new() })
 }

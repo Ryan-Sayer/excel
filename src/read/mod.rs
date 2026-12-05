@@ -356,7 +356,7 @@ impl Workbook {
                     return Ok(Workbook {
                         archive: Archive::empty(),
                         sheets: book.sheets,
-                        names: Vec::new(),
+                        names: book.names,
                         date1904: book.date1904,
                         strings: book.strings,
                         styles: book.styles,
@@ -534,9 +534,10 @@ impl Workbook {
         self.sheets.iter().map(|s| s.name.as_str()).collect()
     }
 
-    /// Names defined in the workbook (Formulas › Name Manager), local ones included. Always empty for
-    /// `.xls` and XML Spreadsheet 2003 files. For an `.xlsb`, names whose formula is too unusual to spell out
-    /// have an empty `formula`.
+    /// Names defined in the workbook (Formulas › Name Manager), local ones included. Excel's own names
+    /// come with the `_xlnm.` prefix an `.xlsx` gives them (`_xlnm.Print_Area`). `.xls` (Excel 5.0 to
+    /// 2003), `.xlsb` and `.ods` files list their names too; a name whose definition cannot be turned
+    /// into text has an empty `formula`. Always empty for XML Spreadsheet 2003 and CSV files.
     pub fn defined_names(&self) -> &[DefinedName] {
         &self.names
     }
@@ -609,10 +610,10 @@ impl Workbook {
         self.rows_of_part(&info.part)
     }
 
-    /// True for an Excel 97–2003 workbook (`.xls`), and also for XML Spreadsheet 2003, `.ods` and CSV
-    /// files, because all are read whole when opened and share a reader. Such a workbook has no tables
-    /// and cannot be edited; an `.xls` or CSV has no formula text or defined names either, but an
-    /// `.ods` does.
+    /// True for an Excel `.xls` workbook (5.0 to 2003), and also for XML Spreadsheet 2003, `.ods` and
+    /// CSV files, because all are read whole when opened and share a reader. Such a workbook has no
+    /// tables and cannot be edited. An `.xls` or `.ods` has formula text and defined names; XML
+    /// Spreadsheet 2003 and CSV files have neither.
     pub fn is_xls(&self) -> bool {
         self.xls.is_some()
     }
@@ -675,10 +676,11 @@ impl Workbook {
     /// [`formula::to_display`](crate::formula::to_display). Shared formulas are spelled out for every
     /// cell.
     ///
-    /// This reads on one thread. `.xls` and XML Spreadsheet 2003 files have no formula text, so every
-    /// `formula` is `None`. An `.xlsb` has it, spelled out from the binary form; a formula using something
-    /// the reader cannot spell (an array constant, a table reference, a reference into another workbook)
-    /// has `None` while its value is still read. The errors are those of [`range`](Workbook::range).
+    /// This reads on one thread. `.xls`, `.xlsb` and `.ods` files give their formulas as text in the
+    /// same form (`SUM(A1:B2)`, newer functions with `_xlfn.`); a formula that cannot be turned into text
+    /// with certainty has `formula` `None` while its value is still read, as do all the cells of an XML
+    /// Spreadsheet 2003 or CSV file. An array formula is given on its first cell only. The errors are
+    /// those of [`range`](Workbook::range).
     ///
     /// ```
     /// # let bytes = {

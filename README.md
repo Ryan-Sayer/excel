@@ -106,9 +106,10 @@ while let Some(row) = rows.next_row()? {
   dates, number formats, merged cells, defined names, sheet kinds and formulas as text. `rows` streams a
   sheet straight from the file, so a big `.xlsb` does not have to fit in memory. Checked cell by cell
   against the `.xlsx` Excel saved it from.
-- **Read old `.xls` files** (Excel 97 to 2003) through the same `open`, `rows` and `range`. You get
-  values, dates, merged cells and sheet names. Checked against calamine on 271 real workbooks
-  (937,569 cells), and every value matched.
+- **Read old `.xls` files** (Excel 5.0 to 2003) through the same `open`, `rows` and `range`. You get
+  values, dates, merged cells, sheet names, defined names and formula text (checked cell by cell
+  against files Excel saved; Excel 5.0/95 files are read except for a few kinds of reference). Values
+  checked against calamine on 271 real workbooks (937,569 cells), and every value matched.
 - **Read "XML Spreadsheet 2003" files**, the plain-XML format many bank, payroll and accounting
   exports still save with an `.xls` name (calamine can't open these). Same `open`, `rows` and
   `range`: values, dates, number formats, merged cells and hidden sheets.
@@ -162,12 +163,13 @@ while let Some(row) = rows.next_row()? {
 
 ## What it doesn't do (yet)
 
-- Excel 95 `.xls` files, and editing `.xlsb`
+- Editing `.xlsb`, `.xls` or `.ods`
 - Writing a password-protected `.xls`, and the oldest `.xls` lock (XOR obfuscation)
 - Totals rows when adding to a table
 - More than one sheet in a CSV (a CSV is one sheet; pick which with `sheet_to_csv_bytes`)
-- Formulas and tables from `.xls` files, and editing `.xls` or `.ods`
+- Tables from `.xls` and `.xlsb` files
 - Tables, charts, pictures, validation, conditional formatting, notes and hyperlinks in a written `.ods`
+  or `.xls`
 - It doesn't calculate formulas. A cell shows the result stored in the file, and Excel recalculates
   when it opens a file the writer or the editor made.
 

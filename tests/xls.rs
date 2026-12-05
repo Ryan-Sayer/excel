@@ -111,6 +111,10 @@ fn workbook_stream(date1904: bool, padding: usize) -> Vec<u8> {
 
 /// Wraps one stream called `Workbook` in a compound file with 512-byte sectors.
 fn compound(stream: &[u8]) -> Vec<u8> {
+    compound_named("Workbook", stream)
+}
+
+fn compound_named(stream_name: &str, stream: &[u8]) -> Vec<u8> {
     const END: u32 = 0xFFFF_FFFE;
     const FREE: u32 = 0xFFFF_FFFF;
     let mini = stream.len() < 4096;
@@ -154,7 +158,7 @@ fn compound(stream: &[u8]) -> Vec<u8> {
         directory[at + 120..at + 128].copy_from_slice(&size.to_le_bytes());
     };
     entry(0, "Root Entry", 5, 1, root_start, root_size);
-    entry(128, "Workbook", 2, FREE, start, stream.len() as u64);
+    entry(128, stream_name, 2, FREE, start, stream.len() as u64);
     let dir = chain(&mut sectors, &mut fat, &directory, 512);
     let fat_sector = sectors.len() as u32;
     fat.push(0xFFFF_FFFD);
@@ -236,17 +240,17 @@ fn reads_a_small_workbook_from_the_mini_stream() {
 }
 
 #[test]
-fn a_password_and_older_formats_are_refused_plainly() {
+fn a_password_and_formats_older_than_excel_5_are_refused_plainly() {
     let mut locked = workbook_stream(false, 0);
     // FILEPASS straight after the BOF.
     let at = 4 + 16;
     locked.splice(at..at, rec(0x002F, &[0u8; 6]));
     assert!(matches!(Workbook::from_bytes(compound(&locked)), Err(excel::Error::Encrypted)));
 
-    let mut biff5 = workbook_stream(false, 0);
-    biff5[4..6].copy_from_slice(&0x0500u16.to_le_bytes());
-    let err = Workbook::from_bytes(compound(&biff5)).err().expect("refused");
-    assert!(err.to_string().contains("BIFF8"), "{err}");
+    let mut biff4 = workbook_stream(false, 0);
+    biff4[4..6].copy_from_slice(&0x0400u16.to_le_bytes());
+    let err = Workbook::from_bytes(compound(&biff4)).err().expect("refused");
+    assert!(err.to_string().contains("BIFF5 and BIFF8"), "{err}");
 
     let err = excel::Editor::from_bytes(compound(&workbook_stream(false, 0))).err().expect("refused");
     assert!(err.to_string().contains(".xls"), "{err}");
@@ -263,4 +267,87 @@ fn damaged_files_are_errors_not_panics() {
         *b = (i * 31 % 251) as u8;
     }
     let _ = Workbook::from_bytes(garbage);
+}
+
+/// A one-sheet Excel 5.0/95 (BIFF5) stream: byte strings in the code page 1251 (Cyrillic), a number with a
+/// date format, and a formula `1+2` with a text-less result.
+fn biff5_stream(codepage: u16, text: &[u8]) -> Vec<u8> {
+    let bof = |kind: u16| rec(0x0809, &[0x0500u16.to_le_bytes(), kind.to_le_bytes(), [0, 0], [0, 0]].concat());
+    let mut globals = bof(0x0005);
+    globals.extend(rec(0x0042, &codepage.to_le_bytes()));
+    globals.extend(rec(0x0022, &0u16.to_le_bytes()));
+    globals.extend(rec(0x041E, &[164u16.to_le_bytes().to_vec(), vec![8], b"dd/mm/yy".to_vec()].concat()));
+    for ifmt in [0u16, 164] {
+        let mut xf = vec![0u8; 12];
+        xf[2..4].copy_from_slice(&ifmt.to_le_bytes());
+        globals.extend(rec(0x00E0, &xf));
+    }
+    let bound_at = globals.len();
+    globals.extend(rec(0x0085, &[vec![0; 4], vec![0, 0, 5], b"Sheet".to_vec()].concat()));
+    globals.extend(rec(0x000A, &[]));
+    let offset = globals.len() as u32;
+    globals[bound_at + 4..bound_at + 8].copy_from_slice(&offset.to_le_bytes());
+
+    let mut sheet = bof(0x0010);
+    sheet.extend(rec(0x0204, &[cell(0, 0, 0), (text.len() as u16).to_le_bytes().to_vec(), text.to_vec()].concat()));
+    sheet.extend(rec(0x0203, &[cell(1, 0, 1), 45_000f64.to_le_bytes().to_vec()].concat()));
+    // 1+2: ptgInt 1, ptgInt 2, ptgAdd. A BIFF5 formula record has the same layout as BIFF8.
+    let tokens = [vec![0x1E, 1, 0], vec![0x1E, 2, 0], vec![0x03]].concat();
+    sheet.extend(rec(
+        0x0006,
+        &[cell(2, 0, 0), 3f64.to_le_bytes().to_vec(), vec![0; 6], (tokens.len() as u16).to_le_bytes().to_vec(), tokens].concat(),
+    ));
+    sheet.extend(rec(0x000A, &[]));
+    globals.extend(sheet);
+    globals
+}
+
+#[test]
+fn reads_an_excel_5_workbook_from_a_book_stream() {
+    // "Привет" in Windows-1251.
+    let stream = biff5_stream(1251, &[0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2]);
+    let book = Workbook::from_bytes(compound_named("Book", &stream)).expect("opens");
+    assert!(book.is_xls());
+    assert_eq!(book.sheet_names(), ["Sheet"]);
+    let range = book.range_with_formulas("Sheet").unwrap();
+    assert_eq!(range.get(0, 0), Value::Text("\u{41F}\u{440}\u{438}\u{432}\u{435}\u{442}"));
+    assert_eq!(range.get(1, 0), Value::Date(45_000.0));
+    assert_eq!(book.number_format(1), "dd/mm/yy");
+    assert_eq!(range.get(2, 0), Value::Number(3.0));
+    assert_eq!(range.formula(2, 0), Some("1+2"));
+
+    // The same bytes in Windows-1252 (the default) and 1250 give the other letters.
+    let west = Workbook::from_bytes(compound_named("Book", &biff5_stream(1252, &[0xE9, 0xE4]))).unwrap();
+    assert_eq!(west.range("Sheet").unwrap().get(0, 0), Value::Text("\u{E9}\u{E4}"));
+    let central = Workbook::from_bytes(compound_named("Book", &biff5_stream(1250, &[0xB3, 0xF5]))).unwrap();
+    assert_eq!(central.range("Sheet").unwrap().get(0, 0), Value::Text("\u{142}\u{151}"));
+    // A code page it has no table for is read as 1252 rather than refused.
+    let other = Workbook::from_bytes(compound_named("Book", &biff5_stream(932, b"plain"))).unwrap();
+    assert_eq!(other.range("Sheet").unwrap().get(0, 0), Value::Text("plain"));
+    // Also found under the name `Workbook`.
+    assert!(Workbook::from_bytes(compound(&stream)).is_ok());
+}
+
+#[test]
+fn crafted_formulas_and_names_are_errors_or_nothing_never_panics() {
+    // Every cut and every flipped byte of a stream that has formulas, names and shared formulas.
+    let book = std::fs::read(format!("{}/tests/xls_fixtures/formulas.xls", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let mut seed = 0x1234_5678u32;
+    for round in 0..300 {
+        let mut copy = book.clone();
+        for _ in 0..8 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let at = 512 + (seed as usize >> 4) % (copy.len() - 512);
+            copy[at] = (seed >> 24) as u8;
+        }
+        if round % 10 == 0 {
+            copy.truncate(copy.len() - round * 7);
+        }
+        if let Ok(b) = Workbook::from_bytes(copy) {
+            let _ = b.defined_names();
+            for name in b.sheet_names() {
+                let _ = b.range_with_formulas(name);
+            }
+        }
+    }
 }

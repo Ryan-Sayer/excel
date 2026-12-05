@@ -209,7 +209,14 @@ impl Parser {
         }
         let styles = Styles::from_formats(&self.custom, self.xf_formats);
         Ok(OdsBook {
-            book: XlsBook { sheets: self.sheets, data: self.data, strings: SharedStrings::default(), styles, date1904: self.date1904 },
+            book: XlsBook {
+                sheets: self.sheets,
+                data: self.data,
+                strings: SharedStrings::default(),
+                styles,
+                date1904: self.date1904,
+                names: Vec::new(),
+            },
             names: self.names,
         })
     }
@@ -548,8 +555,8 @@ impl Parser {
             other => other,
         };
         let formula = formula.map(|f| {
-            let start = self.data.formulas.len() as u32;
-            self.data.formulas.push_str(&f);
+            let start = self.data.formula_text.len() as u32;
+            self.data.formula_text.push_str(&f);
             (start, f.len() as u32)
         });
         let repeat = (c.repeat as usize).min(usize::from(MAX_COL) + 1 - col as usize);

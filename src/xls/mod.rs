@@ -1,25 +1,33 @@
-//! Reading Excel 97–2003 workbooks (`.xls`, BIFF8). The file is a compound file holding one `Workbook`
-//! stream of records: the workbook globals (shared strings, number formats, cell styles, sheet list)
-//! and then each sheet's cells. A workbook is read whole when it is opened (an `.xls` is at most a few
-//! megabytes), and its rows are then handed out through the same [`Rows`](crate::Rows) and
-//! [`Range`](crate::Range) as an `.xlsx`.
+//! Reading Excel 5.0 to 2003 workbooks (`.xls`, BIFF5 and BIFF8). The file is a compound file holding one
+//! `Workbook` (or, in Excel 5.0 and 95, `Book`) stream of records: the workbook globals (shared strings,
+//! number formats, cell styles, defined names, sheet list) and then each sheet's cells. A workbook is
+//! read whole when it is opened (an `.xls` is at most a few megabytes), and its rows are then handed out
+//! through the same [`Rows`](crate::Rows) and [`Range`](crate::Range) as an `.xlsx`.
+//!
+//! Formula text is not worked out when the file is opened: the cell's tokens are kept as they are and
+//! turned into text only when a reader asks for formulas, so reading values costs nothing extra.
 
 pub(crate) mod cfb;
+mod codepage;
+mod functions;
+mod names;
+mod ptg;
+mod records;
 pub(crate) mod xml2003;
 
 use std::collections::HashMap;
 
 use crate::cell::Area;
-use crate::cell_error::CellError;
 use crate::error::{Error, Result};
-use crate::package::{SheetInfo, SheetKind, Visibility};
+use crate::package::{DefinedName, SheetInfo, SheetKind, Visibility};
 use crate::read::{RawCell, SharedStrings, Slot, Styles};
+use names::Globals;
+use records::{Cursor, Record, bad, error_slot, f64_of, record_at, rk, u16_of, u32_of};
 
 pub(crate) use cfb::is_compound;
 
 const BOF: u16 = 0x0809;
 const EOF: u16 = 0x000A;
-const CONTINUE: u16 = 0x003C;
 const FILEPASS: u16 = 0x002F;
 const DATEMODE: u16 = 0x0022;
 const FORMAT: u16 = 0x041E;
@@ -36,11 +44,34 @@ const BOOLERR: u16 = 0x0205;
 const FORMULA: u16 = 0x0006;
 const STRING: u16 = 0x0207;
 const MERGEDCELLS: u16 = 0x00E5;
+const SHRFMLA: u16 = 0x04BC;
+const ARRAY: u16 = 0x0221;
 
 /// One row of an `.xls` sheet: its cells in column order.
 pub(crate) struct XlsRow {
     pub index: u32,
     pub cells: Vec<RawCell>,
+}
+
+/// A formula cell: where it is, and where its tokens are kept in [`XlsSheets::ptg`].
+#[derive(Clone, Copy)]
+pub(crate) struct FormulaRef {
+    pub row: u32,
+    pub col: u16,
+    start: u32,
+    len: u32,
+}
+
+/// A shared formula (`SHRFMLA`) or array formula (`ARRAY`): the cells it covers and where its tokens
+/// are kept.
+struct Shared {
+    first_row: u32,
+    first_col: u16,
+    last_row: u32,
+    last_col: u16,
+    array: bool,
+    start: u32,
+    len: u32,
 }
 
 /// Every sheet's rows, with the text of cells that do not use the shared string table.
@@ -50,8 +81,60 @@ pub(crate) struct XlsSheets {
     /// Each sheet's merged areas.
     pub merges: Vec<Vec<Area>>,
     pub text: String,
-    /// Formula text, for the formats that have it (`.ods`); cells point into it.
-    pub formulas: String,
+    /// Formula text, for the formats that store it as text (`.ods`); cells point into it.
+    pub formula_text: String,
+    /// Each sheet's formula cells, in cell order.
+    pub formulas: Vec<Vec<FormulaRef>>,
+    /// The tokens of every formula, each as `cce` (2 bytes), the tokens, and the data that follows them.
+    ptg: Vec<u8>,
+    shared: Vec<Vec<Shared>>,
+    /// For each sheet, where a shared or array formula starts: its first cell, to its place in `shared`.
+    shared_index: Vec<HashMap<(u32, u16), usize>>,
+    globals: Globals,
+}
+
+impl XlsSheets {
+    /// The text of a formula cell of sheet `sheet`, added to `out`. False (and `out` untouched) when
+    /// the formula cannot be turned into text with certainty.
+    pub fn formula_text(&self, sheet: usize, f: &FormulaRef, out: &mut String) -> bool {
+        self.formula_text_inner(sheet, f).map(|t| out.push_str(&t)).is_some()
+    }
+
+    fn tokens(&self, start: u32, len: u32) -> Option<(&[u8], &[u8])> {
+        let body = self.ptg.get(start as usize..start as usize + len as usize)?;
+        let cce = usize::from(u16::from_le_bytes([*body.first()?, *body.get(1)?]));
+        Some((body.get(2..2 + cce)?, body.get(2 + cce..)?))
+    }
+
+    fn formula_text_inner(&self, sheet: usize, f: &FormulaRef) -> Option<String> {
+        let g = &self.globals;
+        let (rgce, extra) = self.tokens(f.start, f.len)?;
+        let Some((row, col)) = ptg::exp_target(rgce) else {
+            return ptg::decode(g, rgce, extra, ptg::Place { row: f.row, col: f.col, sheet: Some(sheet) });
+        };
+        // A member of a shared or array formula: the definition is in its own record.
+        let list = self.shared.get(sheet)?;
+        let found = self
+            .shared_index
+            .get(sheet)?
+            .get(&(row, col))
+            .copied()
+            .or_else(|| list.iter().position(|s| s.first_row <= row && row <= s.last_row && s.first_col <= col && col <= s.last_col))?;
+        let s = &list[found];
+        let covers = s.first_row <= f.row && f.row <= s.last_row && s.first_col <= f.col && f.col <= s.last_col;
+        if !covers {
+            return None;
+        }
+        let (rgce, extra) = self.tokens(s.start, s.len)?;
+        if s.array {
+            // An array formula is stored once, on its first cell, as in an `.xlsx`.
+            if (f.row, f.col) != (s.first_row, s.first_col) {
+                return None;
+            }
+            return ptg::decode(g, rgce, extra, ptg::Place { row: f.row, col: f.col, sheet: Some(sheet) });
+        }
+        ptg::decode(g, rgce, extra, ptg::Place { row: f.row, col: f.col, sheet: Some(sheet) })
+    }
 }
 
 /// What opening an `.xls` gives the [`Workbook`](crate::Workbook).
@@ -61,10 +144,7 @@ pub(crate) struct XlsBook {
     pub strings: SharedStrings,
     pub styles: Styles,
     pub date1904: bool,
-}
-
-fn bad(why: impl std::fmt::Display) -> Error {
-    Error::Unsupported(format!("not a readable .xls file: {why}"))
+    pub names: Vec<DefinedName>,
 }
 
 /// True when this compound file is a password-protected `.xlsx` rather than a workbook.
@@ -75,7 +155,7 @@ pub(crate) fn is_encrypted_package(bytes: &[u8]) -> bool {
 /// What a compound file turned out to hold.
 pub(crate) enum Opened {
     /// An `.xls` workbook.
-    Book(XlsBook),
+    Book(Box<XlsBook>),
     /// A password-protected `.xlsx`, decrypted to its zip package.
     #[cfg_attr(not(feature = "encryption"), allow(dead_code))]
     Package(Vec<u8>),
@@ -94,177 +174,17 @@ pub(crate) fn open(bytes: &[u8], password: Option<&str>) -> Result<Opened> {
         None if crate::crypto::is_encrypted_package(&cf) => return crate::crypto::open_package(&cf, password).map(Opened::Package),
         #[cfg(not(feature = "encryption"))]
         None if cf.root_stream("EncryptedPackage")?.is_some() => return Err(Error::Encrypted),
-        None if cf.root_stream("Book")?.is_some() => {
-            return Err(Error::Unsupported("Excel 5.0/95 workbooks (BIFF5) are not supported; save it as .xlsx".into()));
-        }
-        None => return Err(bad("there is no Workbook stream")),
+        // Excel 5.0 and 95 call the stream `Book`.
+        None => match cf.root_stream("Book")? {
+            Some(s) => s,
+            None => return Err(bad("there is no Workbook stream")),
+        },
     };
     match parse(&stream) {
         #[cfg(feature = "encryption")]
-        Err(Error::Encrypted) => parse(&crate::crypto::open_stream(&stream, password)?).map(Opened::Book),
-        other => other.map(Opened::Book),
+        Err(Error::Encrypted) => parse(&crate::crypto::open_stream(&stream, password)?).map(|b| Opened::Book(Box::new(b))),
+        other => other.map(|b| Opened::Book(Box::new(b))),
     }
-}
-
-/// One record, with the CONTINUE records that carry on from it.
-struct Record<'a> {
-    kind: u16,
-    parts: Vec<&'a [u8]>,
-}
-
-/// Reads the record at `at`, returning it and where the next one starts.
-fn record_at(stream: &[u8], at: usize) -> Option<(Record<'_>, usize)> {
-    let head = stream.get(at..at + 4)?;
-    let kind = u16::from_le_bytes([head[0], head[1]]);
-    let len = u16::from_le_bytes([head[2], head[3]]) as usize;
-    let body = stream.get(at + 4..at + 4 + len)?;
-    let mut parts = vec![body];
-    let mut next = at + 4 + len;
-    while let Some(h) = stream.get(next..next + 4) {
-        if u16::from_le_bytes([h[0], h[1]]) != CONTINUE {
-            break;
-        }
-        let l = u16::from_le_bytes([h[2], h[3]]) as usize;
-        let Some(b) = stream.get(next + 4..next + 4 + l) else { break };
-        parts.push(b);
-        next += 4 + l;
-    }
-    Some((Record { kind, parts }, next))
-}
-
-/// A cursor over a record and its CONTINUE parts. Where text is cut by a CONTINUE, the next part starts
-/// with a byte saying whether the rest of the characters are one byte or two.
-struct Cursor<'a, 'r> {
-    parts: &'r [&'a [u8]],
-    part: usize,
-    pos: usize,
-}
-
-impl<'a, 'r> Cursor<'a, 'r> {
-    fn new(parts: &'r [&'a [u8]]) -> Self {
-        Cursor { parts, part: 0, pos: 0 }
-    }
-
-    fn current(&mut self) -> Option<&'a [u8]> {
-        while self.part < self.parts.len() && self.pos >= self.parts[self.part].len() {
-            self.part += 1;
-            self.pos = 0;
-        }
-        self.parts.get(self.part).copied()
-    }
-
-    fn u8(&mut self) -> Result<u8> {
-        let p = self.current().ok_or_else(|| bad("a record is cut short"))?;
-        let b = p[self.pos];
-        self.pos += 1;
-        Ok(b)
-    }
-
-    fn u16(&mut self) -> Result<u16> {
-        Ok(u16::from_le_bytes([self.u8()?, self.u8()?]))
-    }
-
-    fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes([self.u8()?, self.u8()?, self.u8()?, self.u8()?]))
-    }
-
-    fn skip(&mut self, mut n: usize) -> Result<()> {
-        while n > 0 {
-            let p = self.current().ok_or_else(|| bad("a record is cut short"))?;
-            let take = n.min(p.len() - self.pos);
-            self.pos += take;
-            n -= take;
-        }
-        Ok(())
-    }
-
-    /// `count` characters, one or two bytes each, into `out`.
-    fn chars(&mut self, count: usize, mut wide: bool, out: &mut String) -> Result<()> {
-        let mut left = count;
-        let mut units: Vec<u16> = Vec::new();
-        while left > 0 {
-            let in_part = self.parts.get(self.part).map_or(0, |p| p.len().saturating_sub(self.pos));
-            if in_part == 0 {
-                // The text goes on in the next CONTINUE, which restates its width.
-                self.part += 1;
-                self.pos = 0;
-                if self.part >= self.parts.len() {
-                    return Err(bad("a string is cut short"));
-                }
-                wide = self.u8()? & 1 != 0;
-                continue;
-            }
-            let p = self.parts[self.part];
-            if wide {
-                let n = left.min(in_part / 2);
-                if n == 0 {
-                    return Err(bad("a string is split inside a character"));
-                }
-                units.extend(p[self.pos..self.pos + n * 2].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])));
-                self.pos += n * 2;
-                left -= n;
-            } else {
-                let n = left.min(in_part);
-                // One-byte characters are the low byte of UTF-16: Latin-1.
-                units.extend(p[self.pos..self.pos + n].iter().map(|&b| u16::from(b)));
-                self.pos += n;
-                left -= n;
-            }
-        }
-        out.extend(char::decode_utf16(units).map(|c| c.unwrap_or('\u{FFFD}')));
-        Ok(())
-    }
-
-    /// An `XLUnicodeString`: a 16-bit length, flags, then the characters.
-    fn unicode_string(&mut self, out: &mut String) -> Result<()> {
-        let count = self.u16()? as usize;
-        let flags = self.u8()?;
-        self.chars(count, flags & 1 != 0, out)
-    }
-
-    /// An `XLUnicodeRichExtendedString` (a shared string): rich-text runs and phonetic data skipped.
-    fn rich_string(&mut self, out: &mut String) -> Result<()> {
-        let count = self.u16()? as usize;
-        let flags = self.u8()?;
-        let runs = if flags & 0x08 != 0 { self.u16()? as usize } else { 0 };
-        let ext = if flags & 0x04 != 0 { self.u32()? as usize } else { 0 };
-        self.chars(count, flags & 1 != 0, out)?;
-        self.skip(runs * 4)?;
-        self.skip(ext)
-    }
-}
-
-fn u16_of(b: &[u8], at: usize) -> Result<u16> {
-    b.get(at..at + 2).map(|s| u16::from_le_bytes([s[0], s[1]])).ok_or_else(|| bad("a record is cut short"))
-}
-
-fn u32_of(b: &[u8], at: usize) -> Result<u32> {
-    b.get(at..at + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]])).ok_or_else(|| bad("a record is cut short"))
-}
-
-fn f64_of(b: &[u8], at: usize) -> Result<f64> {
-    b.get(at..at + 8).map(|s| f64::from_le_bytes(s.try_into().unwrap_or([0; 8]))).ok_or_else(|| bad("a record is cut short"))
-}
-
-/// An RK number: a 30-bit integer or the top 30 bits of a double, perhaps hundredths.
-fn rk(v: u32) -> f64 {
-    let n = if v & 2 != 0 { f64::from((v as i32) >> 2) } else { f64::from_bits(u64::from(v & 0xFFFF_FFFC) << 32) };
-    if v & 1 != 0 { n / 100.0 } else { n }
-}
-
-/// The error for a BIFF error code.
-fn error_slot(code: u8) -> Slot {
-    Slot::Error(match code {
-        0x00 => CellError::Null,
-        0x07 => CellError::Div0,
-        0x0F => CellError::Value,
-        0x17 => CellError::Ref,
-        0x1D => CellError::Name,
-        0x24 => CellError::Num,
-        0x2A => CellError::NotAvailable,
-        0x2B => CellError::GettingData,
-        _ => CellError::Value,
-    })
 }
 
 struct Bound {
@@ -274,11 +194,29 @@ struct Bound {
     kind: SheetKind,
 }
 
+/// A BIFF5 (Excel 5.0 and 95) string: a length, then one-byte characters in the file's code page.
+fn byte_string(b: &[u8], at: usize, len16: bool, codepage: u16, out: &mut String) -> Result<()> {
+    let (len, from) = if len16 {
+        (usize::from(u16_of(b, at)?), at + 2)
+    } else {
+        (usize::from(*b.get(at).ok_or_else(|| bad("a record is cut short"))?), at + 1)
+    };
+    let raw = b.get(from..from + len).ok_or_else(|| bad("a string is cut short"))?;
+    codepage::decode(codepage, raw, out);
+    Ok(())
+}
+
 fn parse(stream: &[u8]) -> Result<XlsBook> {
     let (first, _) = record_at(stream, 0).ok_or_else(|| bad("the Workbook stream is empty"))?;
-    if first.kind != BOF || u16_of(first.parts[0], 0)? != 0x0600 {
-        return Err(Error::Unsupported("only Excel 97–2003 workbooks (BIFF8) can be read; save it as .xlsx".into()));
-    }
+    let biff5 = match (first.kind, u16_of(first.body(), 0)?) {
+        (BOF, 0x0600) => false,
+        (BOF, 0x0500) => true,
+        _ => {
+            return Err(Error::Unsupported(
+                "only Excel 5.0 to 2003 workbooks (BIFF5 and BIFF8) can be read; this one is older, so save it as .xlsx".into(),
+            ));
+        }
+    };
 
     // The globals: everything up to the first EOF.
     let mut strings = SharedStrings::default();
@@ -286,19 +224,28 @@ fn parse(stream: &[u8]) -> Result<XlsBook> {
     let mut xf_formats: Vec<u32> = Vec::new();
     let mut bound: Vec<Bound> = Vec::new();
     let mut date1904 = false;
+    let mut globals = Globals::default();
+    globals.biff5 = biff5;
+    globals.codepage = 1252;
     let mut at = 0;
     while let Some((rec, next)) = record_at(stream, at) {
         at = next;
-        let body = rec.parts[0];
+        let body = rec.body();
         match rec.kind {
             EOF => break,
             FILEPASS => return Err(Error::Encrypted),
             DATEMODE => date1904 = u16_of(body, 0)? == 1,
+            names::CODEPAGE => globals.codepage = u16_of(body, 0)?,
             FORMAT => {
-                let mut c = Cursor::new(&rec.parts);
-                let id = u32::from(c.u16()?);
+                let id = u32::from(u16_of(body, 0)?);
                 let mut code = String::new();
-                c.unicode_string(&mut code)?;
+                if biff5 {
+                    byte_string(body, 2, false, globals.codepage, &mut code)?;
+                } else {
+                    let mut c = Cursor::new(&rec.parts);
+                    c.skip(2)?;
+                    c.unicode_string(&mut code)?;
+                }
                 custom.insert(id, code);
             }
             XF => xf_formats.push(u32::from(u16_of(body, 2)?)),
@@ -306,12 +253,16 @@ fn parse(stream: &[u8]) -> Result<XlsBook> {
                 let offset = u32_of(body, 0)? as usize;
                 let state = body.get(4).copied().unwrap_or(0) & 3;
                 let kind = body.get(5).copied().unwrap_or(0);
-                let mut c = Cursor::new(&rec.parts);
-                c.skip(6)?;
-                let count = c.u8()? as usize;
-                let flags = c.u8()?;
                 let mut name = String::new();
-                c.chars(count, flags & 1 != 0, &mut name)?;
+                if biff5 {
+                    byte_string(body, 6, false, globals.codepage, &mut name)?;
+                } else {
+                    let mut c = Cursor::new(&rec.parts);
+                    c.skip(6)?;
+                    let count = c.u8()? as usize;
+                    let flags = c.u8()?;
+                    c.chars(count, flags & 1 != 0, &mut name)?;
+                }
                 let visibility = match state {
                     0 => Visibility::Visible,
                     1 => Visibility::Hidden,
@@ -325,7 +276,7 @@ fn parse(stream: &[u8]) -> Result<XlsBook> {
                 };
                 bound.push(Bound { name, offset, visibility, kind });
             }
-            SST => {
+            SST if !biff5 => {
                 let mut c = Cursor::new(&rec.parts);
                 c.skip(4)?;
                 let unique = c.u32()? as usize;
@@ -338,26 +289,71 @@ fn parse(stream: &[u8]) -> Result<XlsBook> {
                     strings.push(&s);
                 }
             }
-            _ => {}
+            _ => globals.record(&rec),
         }
     }
     let styles = Styles::from_formats(&custom, xf_formats);
+    globals.sheet_names = bound.iter().map(|b| b.name.clone()).collect();
+    let names = globals.defined_names();
 
     let mut data = XlsSheets::default();
     let mut sheets = Vec::with_capacity(bound.len());
     for (i, b) in bound.into_iter().enumerate() {
-        let mut merges = Vec::new();
-        let rows =
-            if b.kind == SheetKind::Worksheet { read_sheet(stream, b.offset, &styles, &mut data.text, &mut merges)? } else { Vec::new() };
-        data.rows.push(rows);
-        data.merges.push(merges);
+        let mut sheet = SheetData::default();
+        if b.kind == SheetKind::Worksheet {
+            read_sheet(stream, b.offset, &styles, biff5, globals.codepage, &mut data, &mut sheet)?;
+        }
+        data.rows.push(sheet.rows);
+        data.merges.push(sheet.merges);
+        data.formulas.push(sheet.formulas);
+        data.shared_index.push(sheet.shared.iter().enumerate().map(|(i, s)| ((s.first_row, s.first_col), i)).collect());
+        data.shared.push(sheet.shared);
         sheets.push(SheetInfo { name: b.name, visibility: b.visibility, kind: b.kind, part: format!("xls:{i}") });
     }
-    Ok(XlsBook { sheets, data, strings, styles, date1904 })
+    data.globals = globals;
+    Ok(XlsBook { sheets, data, strings, styles, date1904, names })
 }
 
-fn read_sheet(stream: &[u8], start: usize, styles: &Styles, text: &mut String, merges: &mut Vec<Area>) -> Result<Vec<XlsRow>> {
+/// What reading one sheet gives.
+#[derive(Default)]
+struct SheetData {
+    rows: Vec<XlsRow>,
+    merges: Vec<Area>,
+    formulas: Vec<FormulaRef>,
+    shared: Vec<Shared>,
+}
+
+/// Keeps a formula's tokens (`cce`, the tokens, the data after them) and says where. `None` when the
+/// formula is split by a CONTINUE (the text then has no safe way to be put together) or too big.
+fn keep_tokens(ptg: &mut Vec<u8>, rec: &Record<'_>, header: usize) -> Option<(u32, u32)> {
+    if rec.parts.len() != 1 {
+        return None;
+    }
+    let body = rec.body();
+    let cce = usize::from(u16_of(body, header - 2).ok()?);
+    let tokens = body.get(header..)?;
+    if tokens.len() < cce {
+        return None;
+    }
+    let start = u32::try_from(ptg.len()).ok()?;
+    let len = u32::try_from(tokens.len() + 2).ok()?;
+    ptg.extend_from_slice(&(cce as u16).to_le_bytes());
+    ptg.extend_from_slice(tokens);
+    Some((start, len))
+}
+
+fn read_sheet(
+    stream: &[u8],
+    start: usize,
+    styles: &Styles,
+    biff5: bool,
+    codepage: u16,
+    data: &mut XlsSheets,
+    sheet: &mut SheetData,
+) -> Result<()> {
+    let text = &mut data.text;
     let mut found: Vec<(u32, RawCell)> = Vec::new();
+    let mut formulas: Vec<FormulaRef> = Vec::new();
     let number = |n: f64, style: u32| if styles.is_date(style) { Slot::Date(n) } else { Slot::Number(n) };
     let push = |found: &mut Vec<(u32, RawCell)>, row: u16, col: u16, style: u16, slot: Slot| {
         found.push((u32::from(row), RawCell { col, slot, style: u32::from(style), formula: None }));
@@ -369,7 +365,7 @@ fn read_sheet(stream: &[u8], start: usize, styles: &Styles, text: &mut String, m
     let mut depth = 0;
     while let Some((rec, next)) = record_at(stream, at) {
         at = next;
-        let b = rec.parts[0];
+        let b = rec.body();
         match rec.kind {
             BOF => depth += 1,
             EOF => {
@@ -379,7 +375,7 @@ fn read_sheet(stream: &[u8], start: usize, styles: &Styles, text: &mut String, m
                 }
             }
             // Cell records inside a nested sub-stream (the cached values of an embedded chart) are not cells.
-            NUMBER | RK | MULRK | LABELSST | LABEL | RSTRING | BOOLERR | FORMULA | STRING if depth > 1 => {}
+            NUMBER | RK | MULRK | LABELSST | LABEL | RSTRING | BOOLERR | FORMULA | STRING | SHRFMLA | ARRAY if depth > 1 => {}
             NUMBER => {
                 let style = u16_of(b, 4)?;
                 push(&mut found, u16_of(b, 0)?, u16_of(b, 2)?, style, number(f64_of(b, 6)?, u32::from(style)));
@@ -399,12 +395,16 @@ fn read_sheet(stream: &[u8], start: usize, styles: &Styles, text: &mut String, m
                     push(&mut found, row, col, style, number(value, u32::from(style)));
                 }
             }
-            LABELSST => push(&mut found, u16_of(b, 0)?, u16_of(b, 2)?, u16_of(b, 4)?, Slot::Shared(u32_of(b, 6)?)),
+            LABELSST if !biff5 => push(&mut found, u16_of(b, 0)?, u16_of(b, 2)?, u16_of(b, 4)?, Slot::Shared(u32_of(b, 6)?)),
             LABEL | RSTRING => {
-                let mut c = Cursor::new(&rec.parts);
-                c.skip(6)?;
                 let start = text.len();
-                c.unicode_string(text)?;
+                if biff5 {
+                    byte_string(b, 6, true, codepage, text)?;
+                } else {
+                    let mut c = Cursor::new(&rec.parts);
+                    c.skip(6)?;
+                    c.unicode_string(text)?;
+                }
                 let slot = Slot::Inline(start as u32, (text.len() - start) as u32);
                 push(&mut found, u16_of(b, 0)?, u16_of(b, 2)?, u16_of(b, 4)?, slot);
             }
@@ -429,14 +429,38 @@ fn read_sheet(stream: &[u8], start: usize, styles: &Styles, text: &mut String, m
                 } else {
                     number(f64_of(b, 6)?, u32::from(style))
                 };
+                if let Some((start, len)) = keep_tokens(&mut data.ptg, &rec, 22) {
+                    formulas.push(FormulaRef { row: u32::from(row), col, start, len });
+                }
                 push(&mut found, row, col, style, slot);
             }
             STRING => {
                 if let Some(i) = pending_text.take() {
-                    let mut c = Cursor::new(&rec.parts);
                     let start = text.len();
-                    c.unicode_string(text)?;
+                    if biff5 {
+                        byte_string(b, 0, true, codepage, text)?;
+                    } else {
+                        let mut c = Cursor::new(&rec.parts);
+                        c.unicode_string(text)?;
+                    }
                     found[i].1.slot = Slot::Inline(start as u32, (text.len() - start) as u32);
+                }
+            }
+            SHRFMLA | ARRAY => {
+                let (header, array) = if rec.kind == ARRAY { (14, true) } else { (10, false) };
+                let area = (u16_of(b, 0), u16_of(b, 2), b.get(4).copied(), b.get(5).copied());
+                if let (Ok(r0), Ok(r1), Some(c0), Some(c1)) = area
+                    && let Some((start, len)) = keep_tokens(&mut data.ptg, &rec, header)
+                {
+                    sheet.shared.push(Shared {
+                        first_row: u32::from(r0),
+                        first_col: u16::from(c0),
+                        last_row: u32::from(r1),
+                        last_col: u16::from(c1),
+                        array,
+                        start,
+                        len,
+                    });
                 }
             }
             MERGEDCELLS => {
@@ -444,7 +468,7 @@ fn read_sheet(stream: &[u8], start: usize, styles: &Styles, text: &mut String, m
                 for i in 0..count {
                     let at = 2 + i * 8;
                     let (r0, r1, c0, c1) = (u16_of(b, at)?, u16_of(b, at + 2)?, u16_of(b, at + 4)?, u16_of(b, at + 6)?);
-                    merges.push(Area::new(u32::from(r0), c0, u32::from(r1), c1));
+                    sheet.merges.push(Area::new(u32::from(r0), c0, u32::from(r1), c1));
                 }
             }
             _ => {}
@@ -464,5 +488,16 @@ fn read_sheet(stream: &[u8], start: usize, styles: &Styles, text: &mut String, m
             _ => rows.push(XlsRow { index: row, cells: vec![cell] }),
         }
     }
-    Ok(rows)
+    sheet.rows = rows;
+    formulas.sort_by_key(|f| (f.row, f.col));
+    // The last formula written to a cell is the one it holds.
+    let mut kept: Vec<FormulaRef> = Vec::with_capacity(formulas.len());
+    for f in formulas {
+        match kept.last_mut() {
+            Some(prev) if (prev.row, prev.col) == (f.row, f.col) => *prev = f,
+            _ => kept.push(f),
+        }
+    }
+    sheet.formulas = kept;
+    Ok(())
 }
