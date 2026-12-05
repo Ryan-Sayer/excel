@@ -6,7 +6,6 @@
 //! verifier in the file, then decrypt. The ciphers and hashes come from the RustCrypto crates.
 
 pub(crate) mod biff;
-mod cfbwrite;
 mod hash;
 pub(crate) mod ooxml;
 
@@ -81,5 +80,5 @@ pub fn decrypt(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
         return Ok(bytes.to_vec());
     }
     let plain = open_stream(&stream, Some(password))?;
-    cfbwrite::single_stream("Workbook", &plain)
+    crate::cfbwrite::single_stream("Workbook", &plain)
 }

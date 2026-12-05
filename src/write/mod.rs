@@ -36,6 +36,7 @@
 //! # Ok::<(), excel::Error>(())
 //! ```
 
+mod biff8;
 mod chart;
 mod drawing;
 mod features;
@@ -308,6 +309,7 @@ impl Workbook {
     pub fn to_bytes_as(&mut self, format: crate::FileFormat) -> Result<Vec<u8>> {
         match format {
             crate::FileFormat::Xlsx => self.to_bytes(),
+            crate::FileFormat::Xls => biff8::to_bytes(self),
             other => Err(Error::Unsupported(format!("writing {other:?} files is not supported"))),
         }
     }

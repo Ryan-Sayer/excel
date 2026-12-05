@@ -116,6 +116,7 @@
 
 pub mod cell;
 mod cell_error;
+mod cfbwrite;
 #[cfg(feature = "encryption")]
 mod crypto;
 pub mod date;

@@ -121,6 +121,10 @@ while let Some(row) = rows.next_row()? {
   one cell, pictures (PNG, JPEG, GIF, sized from the file header) and charts (column, bar, line, pie,
   doughnut, scatter and area; plain, stacked or percent stacked). Big sheets are built and compressed
   on every core.
+- **Write old `.xls` files** (Excel 97 to 2003) with `save_as(path, FileFormat::Xls)`: values, dates,
+  formats, formulas, merged cells, names, frozen panes and hidden sheets. Anything the old format can't
+  hold (tables, conditional formatting, pictures and so on) is refused with an error that names it.
+  The guide's writing chapter has the limits.
 - **Edit** existing workbooks: `Editor` adds rows to a table or sets cells, and only rewrites the rows
   that changed. Everything else in the file (styles, pivot tables, macros, whatever Excel put there)
   is copied over byte for byte, so nothing gets lost.

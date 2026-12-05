@@ -129,22 +129,22 @@ impl BorderStyle {
 /// [writing chapter](crate::guide::writing) says which.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Format {
-    font_name: Option<String>,
+    pub(super) font_name: Option<String>,
     /// Point size in hundredths.
-    font_size: Option<u32>,
-    bold: bool,
-    italic: bool,
-    underline: bool,
-    strike: bool,
-    font_color: Option<Color>,
-    fill: Option<Color>,
-    num_format: Option<String>,
-    align: Option<Align>,
-    valign: Option<VAlign>,
-    wrap: bool,
-    indent: u8,
-    border: Option<(BorderStyle, Option<Color>)>,
-    border_bottom: Option<(BorderStyle, Option<Color>)>,
+    pub(super) font_size: Option<u32>,
+    pub(super) bold: bool,
+    pub(super) italic: bool,
+    pub(super) underline: bool,
+    pub(super) strike: bool,
+    pub(super) font_color: Option<Color>,
+    pub(super) fill: Option<Color>,
+    pub(super) num_format: Option<String>,
+    pub(super) align: Option<Align>,
+    pub(super) valign: Option<VAlign>,
+    pub(super) wrap: bool,
+    pub(super) indent: u8,
+    pub(super) border: Option<(BorderStyle, Option<Color>)>,
+    pub(super) border_bottom: Option<(BorderStyle, Option<Color>)>,
 }
 
 impl Format {
@@ -278,7 +278,7 @@ pub struct FormatId(pub(crate) u32);
 
 const DEFAULT_FONT: &str = "Calibri";
 
-fn builtin_num_format(code: &str) -> Option<u32> {
+pub(super) fn builtin_num_format(code: &str) -> Option<u32> {
     Some(match code {
         "General" => 0,
         "0" => 1,
@@ -306,7 +306,7 @@ fn builtin_num_format(code: &str) -> Option<u32> {
 
 /// Every format the workbook uses, deduplicated into the tables styles.xml holds.
 pub(crate) struct Styles {
-    formats: Vec<Format>,
+    pub(super) formats: Vec<Format>,
     by_format: HashMap<Format, u32>,
 }
 
