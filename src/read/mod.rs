@@ -82,6 +82,7 @@ impl<'a> Value<'a> {
     }
 
     /// True for an empty cell, or one holding empty text. A cell holding only spaces is not empty.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         matches!(self, Value::Empty) || matches!(self, Value::Text(s) if s.is_empty())
     }
@@ -815,6 +816,7 @@ impl Workbook {
         Ok((table, range))
     }
 
+    #[inline]
     pub(crate) fn value_of<'a>(&'a self, slot: Slot, text: &'a str) -> Value<'a> {
         match slot {
             Slot::Empty => Value::Empty,

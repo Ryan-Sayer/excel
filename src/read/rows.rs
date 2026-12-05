@@ -85,6 +85,7 @@ pub struct Cell<'r> {
 }
 
 impl<'r> Row<'r> {
+    #[inline]
     fn cell_at(&self, c: &RawCell) -> Cell<'r> {
         Cell {
             col: c.col,
@@ -96,6 +97,7 @@ impl<'r> Row<'r> {
 
     /// The cells the file lists (formatted empty cells included), in column order. A cell holding
     /// nothing but a format has `Value::Empty`.
+    #[inline]
     pub fn cells(&self) -> impl Iterator<Item = Cell<'r>> + '_ {
         self.cells.iter().map(move |c| self.cell_at(c))
     }
@@ -437,7 +439,7 @@ pub struct Rows<'wb> {
     /// For an `.xls` sheet: which sheet, the next of its rows, and the next of its formula cells.
     xls: Option<(usize, usize, usize)>,
     /// For an `.xlsb` sheet: the record reader that hands out its rows.
-    xlsb: Option<crate::xlsb::sheet::SheetReader<'wb>>,
+    xlsb: Option<Box<crate::xlsb::sheet::SheetReader<'wb>>>,
     buf: Vec<u8>,
     start: usize,
     eof: bool,
@@ -493,7 +495,7 @@ impl<'wb> Rows<'wb> {
             part,
             source: None,
             xls: None,
-            xlsb: Some(crate::xlsb::sheet::SheetReader::new(source)),
+            xlsb: Some(Box::new(crate::xlsb::sheet::SheetReader::new(source))),
             buf: Vec::new(),
             start: 0,
             eof: true,
@@ -616,41 +618,8 @@ impl<'wb> Rows<'wb> {
         if self.xlsb.is_some() {
             return self.next_row_xlsb();
         }
-        if let Some((sheet, next, next_formula)) = self.xls.as_mut() {
-            let workbook = self.workbook;
-            let Some(data) = workbook.xls.as_ref() else { return Ok(None) };
-            let Some(row) = data.rows.get(*sheet).and_then(|rows| rows.get(*next)) else { return Ok(None) };
-            *next += 1;
-            if !self.parser.want_formulas {
-                return Ok(Some(Row { index: row.index, cells: &row.cells, text: &data.text, formulas: "", workbook }));
-            }
-            // An .ods keeps its formula text whole, with the cells already pointing into it.
-            if data.formulas.get(*sheet).is_none_or(Vec::is_empty) {
-                return Ok(Some(Row { index: row.index, cells: &row.cells, text: &data.text, formulas: &data.formula_text, workbook }));
-            }
-            // Formulas are put into text only now, for the row being handed out.
-            self.parser.cells.clear();
-            self.parser.cells.extend_from_slice(&row.cells);
-            self.parser.formulas.clear();
-            let list = data.formulas.get(*sheet).map_or(&[][..], Vec::as_slice);
-            while list.get(*next_formula).is_some_and(|f| f.row < row.index) {
-                *next_formula += 1;
-            }
-            while let Some(f) = list.get(*next_formula).filter(|f| f.row == row.index) {
-                *next_formula += 1;
-                let Ok(i) = self.parser.cells.binary_search_by_key(&f.col, |c| c.col) else { continue };
-                let start = self.parser.formulas.len();
-                if data.formula_text(*sheet, f, &mut self.parser.formulas) {
-                    self.parser.cells[i].formula = Some((start as u32, (self.parser.formulas.len() - start) as u32));
-                }
-            }
-            return Ok(Some(Row {
-                index: row.index,
-                cells: &self.parser.cells,
-                text: &data.text,
-                formulas: &self.parser.formulas,
-                workbook,
-            }));
+        if self.xls.is_some() {
+            return self.next_row_xls();
         }
         if !self.ensure_rows_phase()? {
             return Ok(None);
@@ -673,6 +642,42 @@ impl<'wb> Rows<'wb> {
         }))
     }
 
+    /// The next row of a sheet read whole when the workbook was opened (`.xls`, `.ods`, CSV...). Kept
+    /// out of line so the `.xlsx` path through [`next_row`](Rows::next_row) stays small.
+    #[inline(never)]
+    fn next_row_xls(&mut self) -> Result<Option<Row<'_>>> {
+        let Some((sheet, next, next_formula)) = self.xls.as_mut() else { return Ok(None) };
+        let workbook = self.workbook;
+        let Some(data) = workbook.xls.as_ref() else { return Ok(None) };
+        let Some(row) = data.rows.get(*sheet).and_then(|rows| rows.get(*next)) else { return Ok(None) };
+        *next += 1;
+        if !self.parser.want_formulas {
+            return Ok(Some(Row { index: row.index, cells: &row.cells, text: &data.text, formulas: "", workbook }));
+        }
+        // An .ods keeps its formula text whole, with the cells already pointing into it.
+        if data.formulas.get(*sheet).is_none_or(Vec::is_empty) {
+            return Ok(Some(Row { index: row.index, cells: &row.cells, text: &data.text, formulas: &data.formula_text, workbook }));
+        }
+        // Formulas are put into text only now, for the row being handed out.
+        self.parser.cells.clear();
+        self.parser.cells.extend_from_slice(&row.cells);
+        self.parser.formulas.clear();
+        let list = data.formulas.get(*sheet).map_or(&[][..], Vec::as_slice);
+        while list.get(*next_formula).is_some_and(|f| f.row < row.index) {
+            *next_formula += 1;
+        }
+        while let Some(f) = list.get(*next_formula).filter(|f| f.row == row.index) {
+            *next_formula += 1;
+            let Ok(i) = self.parser.cells.binary_search_by_key(&f.col, |c| c.col) else { continue };
+            let start = self.parser.formulas.len();
+            if data.formula_text(*sheet, f, &mut self.parser.formulas) {
+                self.parser.cells[i].formula = Some((start as u32, (self.parser.formulas.len() - start) as u32));
+            }
+        }
+        Ok(Some(Row { index: row.index, cells: &self.parser.cells, text: &data.text, formulas: &self.parser.formulas, workbook }))
+    }
+
+    #[inline(never)]
     fn next_row_xlsb(&mut self) -> Result<Option<Row<'_>>> {
         let workbook = self.workbook;
         let (Some(x), Some(ctx)) = (self.xlsb.as_mut(), workbook.xlsb.as_ref()) else { return Ok(None) };
