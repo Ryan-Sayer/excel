@@ -9,6 +9,24 @@ bumps the minor number).
 
 ### Added
 
+- **`FileFormat`** says what kind of file a workbook is: `Workbook::format()` tells you what a file was
+  read as (worked out from its contents), and `write::Workbook::save_as` / `to_bytes_as` choose what
+  to write.
+- **`.xlsb` (Excel binary workbook) reading**, through the same `open`, `rows`, `range` and
+  `range_with_formulas`: values, dates, number formats, merged cells, defined names, the 1904 date
+  system and formula text. Rows stream like an `.xlsx`. Password-protected `.xlsb` files open with
+  their password. Tables are not read, and `Editor` refuses `.xlsb`.
+- **OpenDocument (`.ods`) reading and writing.** Reading (packaged `.ods` and flat `.fods`) gives
+  values, dates, formulas as Excel shows them, number formats, merged cells, hidden sheets and named
+  ranges. `save_as(path, FileFormat::Ods)` writes values, formulas, number formats, fonts, fills,
+  borders, alignment, merges, sizes, hidden rows, columns and sheets, names and freeze panes; what an
+  `.ods` cannot hold (tables, charts, pictures, validation, conditional formatting, notes, links) is
+  refused by name rather than dropped.
+- **Saving with a password.** `write::Workbook::save_with_password` / `to_bytes_with_password`,
+  `Editor::save_with_password` / `to_bytes_with_password`, and `excel::encrypt` for any `.xlsx` or
+  `.xlsm`. Agile encryption (AES-256, SHA-512), as Excel 2010 and later write it, with the integrity
+  check Excel verifies.
+- `Editor::has_password` and `Editor::remove_password`.
 - **CSV and TSV.** `Workbook::from_csv` and `Workbook::open_csv` read delimited text into a one-sheet
   workbook (`FileFormat::Csv`), with `CsvOptions`: delimiter (found automatically from `,` `;` tab
   and `|`, or fixed), quote, type inference (numbers, booleans, ISO dates; IDs with leading zeros and
@@ -25,6 +43,9 @@ bumps the minor number).
 
 ### Changed
 
+- **An `Editor` opened with a password now saves with it.** `save` and `to_bytes` lock the edited
+  workbook again with the password it was opened with, so editing never unlocks a file by accident.
+  Call `Editor::remove_password` first to save it unlocked (the old behaviour).
 - calamine is no longer a dev-dependency. The tools and tests that check this crate against it moved
   to `compare/`, an unpublished crate in the same repository.
 
