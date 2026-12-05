@@ -238,7 +238,7 @@ impl Keys {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::cfbwrite;
+    use crate::cfbwrite;
     use crate::xls::cfb::Compound;
     use crate::{Value, Workbook};
 

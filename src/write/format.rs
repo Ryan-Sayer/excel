@@ -278,7 +278,7 @@ pub struct FormatId(pub(crate) u32);
 
 const DEFAULT_FONT: &str = "Calibri";
 
-fn builtin_num_format(code: &str) -> Option<u32> {
+pub(super) fn builtin_num_format(code: &str) -> Option<u32> {
     Some(match code {
         "General" => 0,
         "0" => 1,
@@ -306,7 +306,7 @@ fn builtin_num_format(code: &str) -> Option<u32> {
 
 /// Every format the workbook uses, deduplicated into the tables styles.xml holds.
 pub(crate) struct Styles {
-    formats: Vec<Format>,
+    pub(super) formats: Vec<Format>,
     by_format: HashMap<Format, u32>,
 }
 

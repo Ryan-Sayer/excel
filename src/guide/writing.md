@@ -693,6 +693,43 @@ Names are written in alphabetical order, as Excel does, and a sheet with an
 keeps for it. Names are not checked for Excel's naming rules, so use letters, digits, underscores and
 dots, and do not make one that looks like a cell (`A1`).
 
+## Old .xls files
+
+[`save_as(path, FileFormat::Xls)`](crate::write::Workbook::save_as) and
+[`to_bytes_as`](crate::write::Workbook::to_bytes_as) write the workbook as an Excel 97-2003 file, for
+the program or the person who still needs one. The same rules apply: it is written once, and a
+workbook that was refused can be fixed and written again.
+
+```rust
+use excel::FileFormat;
+use excel::write::Workbook;
+
+let mut book = Workbook::new();
+let id = book.add_sheet("Sales")?;
+book.sheet(id).write(0, 0, "Total", None)?.formula(0, 1, "=SUM(B2:B9)", None, 0.0)?;
+let bytes = book.to_bytes_as(FileFormat::Xls)?; // or book.save_as("sales.xls", FileFormat::Xls)?
+# assert_eq!(&bytes[..4], [0xD0, 0xCF, 0x11, 0xE0]);
+# Ok::<(), excel::Error>(())
+```
+
+**What is written:** values, dates, number formats, fonts, fills, borders and alignment, column
+widths, row heights, hidden rows, columns and sheets, merged cells, frozen panes, zoom, the active
+sheet, defined names (workbook and sheet), tab colours, and the title, author and company. Formulas
+are written with their cached result, and Excel recalculates them when the file opens.
+
+**Limits of the format**, all checked before anything is written: 65,536 rows and 256 columns (column
+`IV`), 4,000 different cell formats, 500 fonts, 250 custom number formats, text up to 32,767
+characters, formulas up to 1,024 characters, 30 arguments to a function and functions nested 7 deep.
+Colours beyond the 56 in the old palette use the nearest one.
+
+**What is refused**, with an `Error::Unsupported` that names the sheet and the feature: tables,
+conditional formatting, data validation, hyperlinks, notes, pictures and charts, autofilters and
+rich text. A formula can use any function the old format has (about 250, plus `IFERROR`, `SUMIFS`,
+`COUNTIFS`, `AVERAGEIF`, `AVERAGEIFS` and the add-in functions such as `EDATE`, `EOMONTH`,
+`NETWORKDAYS` and `WORKDAY`). One that uses a newer function (`XLOOKUP`, `FILTER`, `LET` and the
+rest), a dynamic array, a table reference or another workbook gives `Error::Unsupported` naming the
+function and the cell, because the old format has no way to write it.
+
 ## Hiding sheets
 
 [`Worksheet::hide`](crate::write::Worksheet::hide) hides a sheet's tab (the person can unhide it in

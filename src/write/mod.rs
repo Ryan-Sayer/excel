@@ -36,6 +36,7 @@
 //! # Ok::<(), excel::Error>(())
 //! ```
 
+mod biff8;
 mod chart;
 mod csv_out;
 mod drawing;
@@ -388,6 +389,7 @@ impl Workbook {
                 self.written = true;
                 Ok(bytes)
             }
+            crate::FileFormat::Xls => biff8::to_bytes(self),
             other => Err(Error::Unsupported(format!("writing {other:?} files is not supported"))),
         }
     }

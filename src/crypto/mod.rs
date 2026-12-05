@@ -9,7 +9,6 @@
 mod agile_write;
 pub(crate) mod biff;
 mod cfbtree;
-mod cfbwrite;
 mod hash;
 pub(crate) mod ooxml;
 
@@ -87,5 +86,5 @@ pub fn decrypt(bytes: &[u8], password: &str) -> Result<Vec<u8>> {
         return Ok(bytes.to_vec());
     }
     let plain = open_stream(&stream, Some(password))?;
-    cfbwrite::single_stream("Workbook", &plain)
+    crate::cfbwrite::single_stream("Workbook", &plain)
 }

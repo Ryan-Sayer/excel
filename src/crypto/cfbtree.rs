@@ -1,5 +1,5 @@
 //! A compound file writer for a tree of storages and streams, small streams included (they go in the
-//! mini stream, as the format requires). [`cfbwrite`](super::cfbwrite) only writes one big stream; an
+//! mini stream, as the format requires). [`cfbwrite`](crate::cfbwrite) only writes one big stream; an
 //! encrypted `.xlsx` needs the `\x06DataSpaces` storage tree beside it.
 //!
 //! Sectors are 512 bytes (version 3), with DIFAT sectors when the allocation table outgrows the header,

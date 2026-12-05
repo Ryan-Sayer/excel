@@ -119,6 +119,7 @@
 
 pub mod cell;
 mod cell_error;
+mod cfbwrite;
 #[cfg(feature = "encryption")]
 mod crypto;
 mod csv;
