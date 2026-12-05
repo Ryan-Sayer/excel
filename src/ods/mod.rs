@@ -1,0 +1,604 @@
+//! OpenDocument spreadsheets (`.ods`, and the flat `.fods` XML form).
+//!
+//! Reading works like the XML Spreadsheet 2003 reader: the whole file is read when the workbook is
+//! opened, into the same row buffers an `.xls` uses, and handed out through the same
+//! [`Rows`](crate::Rows) and [`Range`](crate::Range). Writing is in [`write`].
+
+pub(crate) mod formula;
+pub(crate) mod numfmt;
+pub(crate) mod write;
+
+use std::collections::{HashMap, HashSet};
+
+use crate::cell::{Area, MAX_COL, MAX_ROW};
+use crate::cell_error::CellError;
+use crate::error::{Error, Result};
+use crate::package::{DefinedName, SheetInfo, SheetKind, Visibility};
+use crate::read::{RawCell, SharedStrings, Slot, Styles};
+use crate::xls::{XlsBook, XlsRow, XlsSheets};
+use crate::xml::{Event, Reader, Tag, local};
+use crate::zip::Archive;
+
+pub(crate) const MIMETYPE: &str = "application/vnd.oasis.opendocument.spreadsheet";
+
+/// What opening an `.ods` gives the [`Workbook`](crate::Workbook).
+pub(crate) struct OdsBook {
+    pub book: XlsBook,
+    pub names: Vec<DefinedName>,
+}
+
+/// Cells a file may repeat (`number-columns-repeated` and `number-rows-repeated` on cells that hold
+/// something) beyond the ones it lists, in the whole workbook. A real sheet repeats a handful of
+/// formatted cells; a crafted one can ask for billions.
+const REPEAT_BUDGET: usize = 4_000_000;
+
+/// The most text one cell may hold, in bytes (Excel's own limit is 32,767 characters).
+const MAX_CELL_TEXT: usize = 1 << 20;
+
+fn bad(why: impl std::fmt::Display) -> Error {
+    Error::Unsupported(format!("not a readable OpenDocument spreadsheet: {why}"))
+}
+
+/// Looks at a zip package and says whether it is an `.ods`. An OpenDocument file of another kind (text,
+/// presentation) is an error that says so; any other package is not one.
+pub(crate) fn is_package(archive: &Archive) -> Result<bool> {
+    let Some(entry) = archive.entry("mimetype") else { return Ok(false) };
+    let bytes = archive.read_entry(entry)?;
+    let kind = String::from_utf8_lossy(&bytes);
+    let kind = kind.trim();
+    if kind.starts_with(MIMETYPE) {
+        return Ok(true);
+    }
+    if kind.starts_with("application/vnd.oasis.opendocument.") {
+        return Err(Error::Unsupported(format!("this is an OpenDocument file, but not a spreadsheet ({kind})")));
+    }
+    Ok(false)
+}
+
+/// True when the bytes are a flat OpenDocument spreadsheet (`.fods`): one XML file.
+pub(crate) fn is_flat(bytes: &[u8]) -> bool {
+    let start = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let start = &start[start.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(start.len())..];
+    if !(start.starts_with(b"<?xml") || start.starts_with(b"<office:document")) {
+        return false;
+    }
+    let head = &start[..start.len().min(8192)];
+    memchr::memmem::find(head, b"<office:document").is_some() && memchr::memmem::find(head, MIMETYPE.as_bytes()).is_some()
+}
+
+/// Reads an `.ods` package.
+pub(crate) fn read_package(archive: &Archive) -> Result<OdsBook> {
+    let mut parser = Parser::new();
+    // Named styles first, then the document, whose cells refer to them.
+    if archive.contains("styles.xml") {
+        parser.document(&archive.read_xml("styles.xml")?)?;
+    }
+    parser.document(&archive.read_xml("content.xml")?)?;
+    parser.finish()
+}
+
+/// Reads a flat `.fods` file.
+pub(crate) fn read_flat(bytes: &[u8]) -> Result<OdsBook> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let mut parser = Parser::new();
+    parser.document(bytes)?;
+    parser.finish()
+}
+
+/// The sheet being read.
+struct SheetState {
+    rows: Vec<XlsRow>,
+    merges: Vec<Area>,
+    /// The default cell style of each column, by name.
+    columns: Vec<Option<String>>,
+    /// The row the next `table-row` starts at.
+    row: u32,
+}
+
+/// The row being read.
+struct RowState {
+    repeat: u32,
+    style: Option<String>,
+    cells: Vec<RawCell>,
+    col: u32,
+}
+
+/// The cell being read.
+#[derive(Default)]
+struct CellState {
+    covered: bool,
+    repeat: u32,
+    value_type: Option<String>,
+    value: Option<String>,
+    date_value: Option<String>,
+    time_value: Option<String>,
+    boolean_value: Option<String>,
+    string_value: Option<String>,
+    error: bool,
+    formula: Option<String>,
+    style: Option<String>,
+    span_cols: u32,
+    span_rows: u32,
+    text: String,
+    paragraphs: u32,
+    last_space: bool,
+}
+
+struct Parser {
+    // Number formats and cell styles.
+    data_styles: HashMap<String, String>,
+    cell_styles: HashMap<String, (Option<String>, Option<String>)>,
+    hidden_table_styles: HashSet<String>,
+    xf_by_style: HashMap<String, u32>,
+    xf_by_code: HashMap<String, u32>,
+    custom: HashMap<u32, String>,
+    xf_formats: Vec<u32>,
+    // What the document holds.
+    sheets: Vec<SheetInfo>,
+    data: XlsSheets,
+    names: Vec<DefinedName>,
+    date1904: bool,
+    budget: usize,
+}
+
+fn attr(t: &Tag<'_>, name: &[u8]) -> Option<String> {
+    t.attr_str(name).map(|s| s.into_owned())
+}
+
+fn count(t: &Tag<'_>, name: &[u8]) -> u32 {
+    t.attr_str(name).and_then(|v| v.trim().parse::<u64>().ok()).map_or(1, |n| n.clamp(1, 1 << 31) as u32)
+}
+
+/// A duration such as `PT12H30M00S` or `P1DT6H`, as days.
+fn parse_duration(text: &str) -> Option<f64> {
+    let rest = text.trim().strip_prefix('P')?;
+    let (date, time) = match rest.split_once('T') {
+        Some((d, t)) => (d, t),
+        None => (rest, ""),
+    };
+    let mut seconds = 0.0;
+    let mut number = String::new();
+    for c in date.chars() {
+        match c {
+            '0'..='9' | '.' => {
+                number.push(c);
+                continue;
+            }
+            'D' => seconds += number.parse::<f64>().ok()? * 86_400.0,
+            _ => return None,
+        }
+        number.clear();
+    }
+    number.clear();
+    for c in time.chars() {
+        match c {
+            '0'..='9' | '.' => number.push(c),
+            'H' => seconds += number.parse::<f64>().ok()? * 3_600.0,
+            'M' => seconds += number.parse::<f64>().ok()? * 60.0,
+            'S' => seconds += number.parse::<f64>().ok()?,
+            _ => return None,
+        }
+        if !c.is_ascii_digit() && c != '.' {
+            number.clear();
+        }
+    }
+    Some(seconds / 86_400.0)
+}
+
+impl Parser {
+    fn new() -> Self {
+        Parser {
+            data_styles: HashMap::new(),
+            cell_styles: HashMap::new(),
+            hidden_table_styles: HashSet::new(),
+            xf_by_style: HashMap::new(),
+            xf_by_code: HashMap::new(),
+            custom: HashMap::new(),
+            xf_formats: vec![0],
+            sheets: Vec::new(),
+            data: XlsSheets::default(),
+            names: Vec::new(),
+            date1904: false,
+            budget: REPEAT_BUDGET,
+        }
+    }
+
+    fn finish(self) -> Result<OdsBook> {
+        if self.sheets.is_empty() {
+            return Err(bad("it has no sheets"));
+        }
+        let styles = Styles::from_formats(&self.custom, self.xf_formats);
+        Ok(OdsBook {
+            book: XlsBook { sheets: self.sheets, data: self.data, strings: SharedStrings::default(), styles, date1904: self.date1904 },
+            names: self.names,
+        })
+    }
+
+    /// The cell style (an index into the workbook's styles) for a number format code.
+    fn xf_for_code(&mut self, code: &str) -> u32 {
+        if code == "General" {
+            return 0;
+        }
+        if let Some(&xf) = self.xf_by_code.get(code) {
+            return xf;
+        }
+        let id = 164 + self.custom.len() as u32;
+        self.custom.insert(id, code.to_string());
+        self.xf_formats.push(id);
+        let xf = self.xf_formats.len() as u32 - 1;
+        self.xf_by_code.insert(code.to_string(), xf);
+        xf
+    }
+
+    /// The cell style for a named ODS cell style: its number format, following parent styles.
+    fn xf_of(&mut self, name: &str) -> u32 {
+        if let Some(&xf) = self.xf_by_style.get(name) {
+            return xf;
+        }
+        let mut data_style = None;
+        let mut current = Some(name.to_string());
+        for _ in 0..16 {
+            let Some(n) = current else { break };
+            let Some((parent, data)) = self.cell_styles.get(&n) else { break };
+            if data.is_some() {
+                data_style = data.clone();
+                break;
+            }
+            current = parent.clone();
+        }
+        let code = data_style.and_then(|d| self.data_styles.get(&d).cloned()).unwrap_or_else(|| "General".into());
+        let xf = self.xf_for_code(&code);
+        self.xf_by_style.insert(name.to_string(), xf);
+        xf
+    }
+
+    /// Reads one XML document: `styles.xml`, `content.xml` or a whole flat file.
+    fn document(&mut self, bytes: &[u8]) -> Result<()> {
+        let mut r = Reader::new(bytes);
+        let mut style: Option<(String, String)> = None;
+        let mut data_style: Option<(String, numfmt::Builder)> = None;
+        let mut sheet: Option<SheetState> = None;
+        let mut row: Option<RowState> = None;
+        let mut cell: Option<CellState> = None;
+        let mut in_p = 0u32;
+        loop {
+            let event = r.next();
+            match event {
+                Event::Eof => break,
+                Event::Text(t) => {
+                    if let (Some(c), true) = (cell.as_mut(), in_p > 0) {
+                        let text = crate::xml::unescape(t);
+                        for ch in text.chars() {
+                            if matches!(ch, ' ' | '\t' | '\n' | '\r') {
+                                if !c.last_space {
+                                    c.text.push(' ');
+                                    c.last_space = true;
+                                }
+                            } else {
+                                c.text.push(ch);
+                                c.last_space = false;
+                            }
+                        }
+                        if c.text.len() > MAX_CELL_TEXT {
+                            return Err(bad("a cell holds more than 1 MB of text"));
+                        }
+                    }
+                }
+                Event::CData(_) => {}
+                Event::Start(ref t) | Event::Empty(ref t) => {
+                    let is_start = matches!(event, Event::Start(_));
+                    let name = t.local_name();
+                    // Inside a number format.
+                    if let Some((_, builder)) = data_style.as_mut() {
+                        match name {
+                            b"text" if is_start => builder.text(&r.read_text()),
+                            b"currency-symbol" if is_start => builder.currency_symbol(&r.read_text()),
+                            n => builder.element(n, t),
+                        }
+                        continue;
+                    }
+                    match name {
+                        b"style" => {
+                            let name = attr(t, b"name").unwrap_or_default();
+                            let family = attr(t, b"family").unwrap_or_default();
+                            if family == "table-cell" {
+                                self.cell_styles.insert(name.clone(), (attr(t, b"parent-style-name"), attr(t, b"data-style-name")));
+                            }
+                            if is_start {
+                                style = Some((name, family));
+                            }
+                        }
+                        b"table-properties" => {
+                            if let Some((name, family)) = &style
+                                && family == "table"
+                                && t.attr(b"display") == Some(b"false")
+                            {
+                                self.hidden_table_styles.insert(name.clone());
+                            }
+                        }
+                        b"number-style" | b"percentage-style" | b"currency-style" | b"date-style" | b"time-style" | b"boolean-style"
+                        | b"text-style" => {
+                            let id = attr(t, b"name").unwrap_or_default();
+                            let elapsed = t.attr(b"truncate-on-overflow") == Some(b"false");
+                            if is_start {
+                                data_style = Some((id, numfmt::Builder::new(elapsed)));
+                            } else if name == b"text-style" {
+                                self.data_styles.insert(id, "@".into());
+                            }
+                        }
+                        b"null-date" => {
+                            if t.attr(b"date-value").is_some_and(|v| v.starts_with(b"1904")) {
+                                self.date1904 = true;
+                            }
+                        }
+                        b"table" => {
+                            let i = self.sheets.len();
+                            let name = attr(t, b"name").unwrap_or_else(|| format!("Sheet{}", i + 1));
+                            let hidden = attr(t, b"style-name").is_some_and(|s| self.hidden_table_styles.contains(&s));
+                            self.sheets.push(SheetInfo {
+                                name,
+                                visibility: if hidden { Visibility::Hidden } else { Visibility::Visible },
+                                kind: SheetKind::Worksheet,
+                                part: format!("xls:{i}"),
+                            });
+                            self.data.rows.push(Vec::new());
+                            self.data.merges.push(Vec::new());
+                            if is_start {
+                                sheet = Some(SheetState { rows: Vec::new(), merges: Vec::new(), columns: Vec::new(), row: 0 });
+                            }
+                        }
+                        b"table-column" if sheet.is_some() => {
+                            let n = count(t, b"number-columns-repeated") as usize;
+                            let style = attr(t, b"default-cell-style-name");
+                            if let Some(s) = sheet.as_mut() {
+                                let room = (usize::from(MAX_COL) + 1).saturating_sub(s.columns.len());
+                                s.columns.extend(std::iter::repeat_n(style, n.min(room)));
+                            }
+                        }
+                        b"table-row" if sheet.is_some() => {
+                            let repeat = count(t, b"number-rows-repeated");
+                            if is_start {
+                                row = Some(RowState { repeat, style: attr(t, b"default-cell-style-name"), cells: Vec::new(), col: 0 });
+                            } else if let Some(s) = sheet.as_mut() {
+                                s.row = s.row.saturating_add(repeat);
+                            }
+                        }
+                        b"table-cell" | b"covered-table-cell" if row.is_some() => {
+                            let c = CellState {
+                                covered: name == b"covered-table-cell",
+                                repeat: count(t, b"number-columns-repeated"),
+                                value_type: attr(t, b"value-type"),
+                                value: attr(t, b"value"),
+                                date_value: attr(t, b"date-value"),
+                                time_value: attr(t, b"time-value"),
+                                boolean_value: attr(t, b"boolean-value"),
+                                string_value: attr(t, b"string-value"),
+                                error: t.attrs().any(|(k, v)| local(k) == b"value-type" && v == b"error" && k.starts_with(b"calcext")),
+                                formula: attr(t, b"formula"),
+                                style: attr(t, b"style-name"),
+                                span_cols: count(t, b"number-columns-spanned"),
+                                span_rows: count(t, b"number-rows-spanned"),
+                                text: String::new(),
+                                paragraphs: 0,
+                                last_space: true,
+                            };
+                            if is_start {
+                                cell = Some(c);
+                            } else if let (Some(s), Some(rw)) = (sheet.as_mut(), row.as_mut()) {
+                                self.finish_cell(c, s, rw)?;
+                            }
+                        }
+                        b"p" | b"h" if cell.is_some() => {
+                            if is_start {
+                                in_p += 1;
+                            }
+                            if let Some(c) = cell.as_mut() {
+                                if c.paragraphs > 0 {
+                                    c.text.push('\n');
+                                }
+                                c.paragraphs += 1;
+                                c.last_space = true;
+                            }
+                        }
+                        b"s" if cell.is_some() && in_p > 0 => {
+                            if let Some(c) = cell.as_mut() {
+                                let n = count(t, b"c") as usize;
+                                if c.text.len() + n > MAX_CELL_TEXT {
+                                    return Err(bad("a cell holds more than 1 MB of text"));
+                                }
+                                c.text.extend(std::iter::repeat_n(' ', n));
+                                c.last_space = false;
+                            }
+                            if is_start {
+                                r.skip_element();
+                            }
+                        }
+                        b"tab" if cell.is_some() && in_p > 0 => {
+                            if let Some(c) = cell.as_mut() {
+                                c.text.push('\t');
+                                c.last_space = false;
+                            }
+                        }
+                        b"line-break" if cell.is_some() && in_p > 0 => {
+                            if let Some(c) = cell.as_mut() {
+                                c.text.push('\n');
+                                c.last_space = true;
+                            }
+                        }
+                        // Notes and drawings in a cell carry text of their own.
+                        b"annotation" | b"frame" | b"shapes" if cell.is_some() && is_start => r.skip_element(),
+                        b"named-range" => {
+                            if let (Some(n), Some(address)) = (attr(t, b"name"), attr(t, b"cell-range-address")) {
+                                let first = address.split(' ').next().unwrap_or("");
+                                let formula = formula::reference_to_a1(first).unwrap_or(address.clone());
+                                self.names.push(DefinedName { name: n, formula, sheet: self.local_sheet(&sheet), hidden: false });
+                            }
+                        }
+                        b"named-expression" => {
+                            if let (Some(n), Some(expr)) = (attr(t, b"name"), attr(t, b"expression")) {
+                                let formula = formula::from_openformula(&expr);
+                                self.names.push(DefinedName { name: n, formula, sheet: self.local_sheet(&sheet), hidden: false });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Event::End(n) => {
+                    let name = local(n);
+                    if data_style.is_some() {
+                        if matches!(
+                            name,
+                            b"number-style"
+                                | b"percentage-style"
+                                | b"currency-style"
+                                | b"date-style"
+                                | b"time-style"
+                                | b"boolean-style"
+                                | b"text-style"
+                        ) && let Some((id, builder)) = data_style.take()
+                        {
+                            let positive = builder.positive.clone();
+                            let own = builder.finish();
+                            let code = match positive.and_then(|p| self.data_styles.get(&p).cloned()) {
+                                Some(pos) => format!("{pos};{own}"),
+                                None => own,
+                            };
+                            self.data_styles.insert(id, code);
+                        }
+                        continue;
+                    }
+                    match name {
+                        b"style" => style = None,
+                        b"p" | b"h" => in_p = in_p.saturating_sub(1),
+                        b"table-cell" | b"covered-table-cell" => {
+                            if let (Some(c), Some(s), Some(rw)) = (cell.take(), sheet.as_mut(), row.as_mut()) {
+                                self.finish_cell(c, s, rw)?;
+                            }
+                            in_p = 0;
+                        }
+                        b"table-row" => {
+                            if let (Some(rw), Some(s)) = (row.take(), sheet.as_mut()) {
+                                self.finish_row(rw, s)?;
+                            }
+                        }
+                        b"table" => {
+                            if let Some(s) = sheet.take() {
+                                let i = self.sheets.len() - 1;
+                                self.data.rows[i] = s.rows;
+                                self.data.merges[i] = s.merges;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The sheet a defined name belongs to: the one being read, or none for a workbook-wide name.
+    fn local_sheet(&self, sheet: &Option<SheetState>) -> Option<usize> {
+        sheet.as_ref().map(|_| self.sheets.len() - 1)
+    }
+
+    fn finish_row(&mut self, row: RowState, sheet: &mut SheetState) -> Result<()> {
+        let at = sheet.row;
+        sheet.row = sheet.row.saturating_add(row.repeat);
+        if row.cells.is_empty() || at > MAX_ROW {
+            return Ok(());
+        }
+        let copies = row.repeat.min(MAX_ROW - at + 1) as usize;
+        // A row copy costs its cells and its own bookkeeping.
+        let extra = (row.cells.len() + 4).saturating_mul(copies - 1);
+        self.budget = self.budget.checked_sub(extra).ok_or_else(|| bad("it repeats cells too many times to read"))?;
+        for k in 0..copies as u32 {
+            sheet.rows.push(XlsRow { index: at + k, cells: row.cells.clone() });
+        }
+        Ok(())
+    }
+
+    fn finish_cell(&mut self, c: CellState, sheet: &mut SheetState, row: &mut RowState) -> Result<()> {
+        let col = row.col;
+        row.col = row.col.saturating_add(c.repeat);
+        if c.covered || col > u32::from(MAX_COL) || sheet.row > MAX_ROW {
+            return Ok(());
+        }
+        let slot = self.slot_of(&c);
+        let formula = c.formula.as_deref().filter(|f| !f.is_empty()).map(formula::from_openformula);
+        if c.span_cols > 1 || c.span_rows > 1 {
+            let last_row = sheet.row.saturating_add(c.span_rows - 1).min(MAX_ROW);
+            let last_col = col.saturating_add(c.span_cols - 1).min(u32::from(MAX_COL)) as u16;
+            sheet.merges.push(Area::new(sheet.row, col as u16, last_row, last_col));
+        }
+        if slot == Slot::Empty && formula.is_none() {
+            return Ok(());
+        }
+        let style_name = c.style.clone().or_else(|| row.style.clone()).or_else(|| sheet.columns.get(col as usize).cloned().flatten());
+        let style = style_name.map_or(0, |n| self.xf_of(&n));
+        let slot = match slot {
+            Slot::Inline(..) => {
+                if self.data.text.len() + c.text.len() >= u32::MAX as usize {
+                    return Err(bad("there is more text than can be read"));
+                }
+                let start = self.data.text.len() as u32;
+                let text = c.string_value.as_deref().filter(|_| c.text.is_empty()).unwrap_or(&c.text);
+                self.data.text.push_str(text);
+                Slot::Inline(start, text.len() as u32)
+            }
+            other => other,
+        };
+        let formula = formula.map(|f| {
+            let start = self.data.formulas.len() as u32;
+            self.data.formulas.push_str(&f);
+            (start, f.len() as u32)
+        });
+        let repeat = (c.repeat as usize).min(usize::from(MAX_COL) + 1 - col as usize);
+        self.budget = self.budget.checked_sub(repeat - 1).ok_or_else(|| bad("it repeats cells too many times to read"))?;
+        for k in 0..repeat {
+            row.cells.push(RawCell { col: col as u16 + k as u16, slot, style, formula });
+        }
+        Ok(())
+    }
+
+    /// What the cell holds. Text is marked `Inline` here and stored by the caller.
+    fn slot_of(&self, c: &CellState) -> Slot {
+        let number = |v: &Option<String>| v.as_deref().and_then(|v| v.trim().parse::<f64>().ok()).filter(|n| n.is_finite());
+        let text_slot = || {
+            if c.text.is_empty() && c.string_value.as_deref().is_none_or(str::is_empty) { Slot::Empty } else { Slot::Inline(0, 0) }
+        };
+        let serial = |n: f64| if self.date1904 { n - 1462.0 } else { n };
+        match c.value_type.as_deref() {
+            _ if c.error => Slot::Error(CellError::from_file(c.text.trim())),
+            Some("error") => {
+                Slot::Error(CellError::from_file(c.string_value.as_deref().filter(|s| !s.is_empty()).unwrap_or(c.text.trim())))
+            }
+            Some("float" | "percentage" | "currency") => number(&c.value).map_or(Slot::Empty, Slot::Number),
+            Some("date") => {
+                c.date_value.as_deref().and_then(|d| crate::date::parse_iso(d.trim())).map_or(Slot::Empty, |n| Slot::Date(serial(n)))
+            }
+            Some("time") => c.time_value.as_deref().and_then(parse_duration).map_or(Slot::Empty, Slot::Date),
+            Some("boolean") => match c.boolean_value.as_deref().map(str::trim) {
+                Some("true") => Slot::Bool(true),
+                Some("false") => Slot::Bool(false),
+                _ => Slot::Empty,
+            },
+            Some("string") | None => text_slot(),
+            Some(_) => text_slot(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("PT12H"), Some(0.5));
+        assert_eq!(parse_duration("PT06H00M00S"), Some(0.25));
+        assert_eq!(parse_duration("P1DT12H"), Some(1.5));
+        assert_eq!(parse_duration("PT36H"), Some(1.5));
+        assert_eq!(parse_duration("PT0H0M30.5S"), Some(30.5 / 86_400.0));
+        assert_eq!(parse_duration("nope"), None);
+    }
+}

@@ -162,7 +162,8 @@ while let Some(row) = rows.next_row()? {
 - Writing a password-protected `.xls`, and the oldest `.xls` lock (XOR obfuscation)
 - Totals rows when adding to a table
 - More than one sheet in a CSV (a CSV is one sheet; pick which with `sheet_to_csv_bytes`)
-- Formulas and tables from `.xls` files, and editing `.xls`
+- Formulas and tables from `.xls` files, and editing `.xls` or `.ods`
+- Tables, charts, pictures, validation, conditional formatting, notes and hyperlinks in a written `.ods`
 - It doesn't calculate formulas. A cell shows the result stored in the file, and Excel recalculates
   when it opens a file the writer or the editor made.
 

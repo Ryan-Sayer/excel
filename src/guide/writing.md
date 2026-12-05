@@ -762,3 +762,24 @@ let bytes = book.to_bytes()?;
 assert!(excel::Workbook::from_bytes(bytes)?.table("Sales").is_ok());
 # Ok::<(), excel::Error>(())
 ```
+
+## Other formats
+
+The same workbook can be written as an OpenDocument spreadsheet:
+
+```rust
+use excel::FileFormat;
+use excel::write::Workbook;
+
+let mut book = Workbook::new();
+let id = book.add_sheet("Data")?;
+book.sheet(id).write(0, 0, "Item", None)?;
+let bytes = book.to_bytes_as(FileFormat::Ods)?; // or book.save_as("data.ods", FileFormat::Ods)?
+assert_eq!(excel::Workbook::from_bytes(bytes)?.format(), FileFormat::Ods);
+# Ok::<(), excel::Error>(())
+```
+
+`FileFormat::Xlsx` is the same as `to_bytes`. An `.ods` holds less than an `.xlsx`: when the workbook
+uses something it can't hold yet (tables, charts, validation and so on), you get an
+[`Error::Unsupported`](crate::Error::Unsupported) naming it, and nothing is written. The list is in
+[Old and odd files](crate::guide::old_and_odd_files). A workbook is written once, whichever format.

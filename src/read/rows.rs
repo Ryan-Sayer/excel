@@ -90,7 +90,7 @@ impl<'r> Row<'r> {
             col: c.col,
             value: self.workbook.value_of(c.slot, self.text),
             style: c.style,
-            formula: c.formula.map(|(s, l)| &self.formulas[s as usize..(s + l) as usize]),
+            formula: c.formula.and_then(|(s, l)| self.formulas.get(s as usize..(s + l) as usize)),
         }
     }
 
@@ -621,7 +621,9 @@ impl<'wb> Rows<'wb> {
             let Some(data) = workbook.xls.as_ref() else { return Ok(None) };
             let Some(row) = data.rows.get(*sheet).and_then(|rows| rows.get(*next)) else { return Ok(None) };
             *next += 1;
-            return Ok(Some(Row { index: row.index, cells: &row.cells, text: &data.text, formulas: "", workbook }));
+            // Only .ods rows carry formula text; the buffer is left out unless formulas were asked for.
+            let formulas = if self.parser.want_formulas { data.formulas.as_str() } else { "" };
+            return Ok(Some(Row { index: row.index, cells: &row.cells, text: &data.text, formulas, workbook }));
         }
         if !self.ensure_rows_phase()? {
             return Ok(None);

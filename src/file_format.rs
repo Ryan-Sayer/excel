@@ -28,6 +28,8 @@ pub enum FileFormat {
     Csv,
     /// Excel binary workbook: `.xlsb`, a zip package of binary records.
     Xlsb,
+    /// OpenDocument spreadsheet: `.ods` (and the flat `.fods` XML form, which is read the same way).
+    Ods,
 }
 
 impl FileFormat {
@@ -38,6 +40,7 @@ impl FileFormat {
             FileFormat::Xls | FileFormat::Xml2003 => "xls",
             FileFormat::Csv => "csv",
             FileFormat::Xlsb => "xlsb",
+            FileFormat::Ods => "ods",
         }
     }
 }
