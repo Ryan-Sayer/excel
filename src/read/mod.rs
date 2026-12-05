@@ -269,6 +269,7 @@ pub struct Workbook {
     pub(crate) styles: Styles,
     /// An `.xls` workbook's rows, read whole when it was opened; `None` for `.xlsx`.
     pub(crate) xls: Option<crate::xls::XlsSheets>,
+    format: crate::FileFormat,
 }
 
 impl Workbook {
@@ -354,6 +355,7 @@ impl Workbook {
                         strings: book.strings,
                         styles: book.styles,
                         xls: Some(book.data),
+                        format: crate::FileFormat::Xls,
                     });
                 }
                 // A password-protected .xlsx: read the zip inside it as usual.
@@ -373,6 +375,7 @@ impl Workbook {
                     strings: book.strings,
                     styles: book.styles,
                     xls: Some(book.data),
+                    format: crate::FileFormat::Xml2003,
                 });
             }
             if looks_like_text(&bytes) {
@@ -391,7 +394,16 @@ impl Workbook {
             Some(rel) if archive.contains(&rel.target) => Styles::parse(&archive.read_xml(&rel.target)?)?,
             _ => Styles::default(),
         };
-        Ok(Workbook { archive, sheets: wb.sheets, names: wb.names, date1904: wb.date1904, strings, styles, xls: None })
+        Ok(Workbook {
+            archive,
+            sheets: wb.sheets,
+            names: wb.names,
+            date1904: wb.date1904,
+            strings,
+            styles,
+            xls: None,
+            format: crate::FileFormat::Xlsx,
+        })
     }
 
     /// The sheets in tab order, with each one's name, visibility and kind. Hidden sheets are included.
@@ -483,6 +495,11 @@ impl Workbook {
     /// or defined names, and cannot be edited.
     pub fn is_xls(&self) -> bool {
         self.xls.is_some()
+    }
+
+    /// The kind of file this workbook was read from, worked out from its contents.
+    pub fn format(&self) -> crate::FileFormat {
+        self.format
     }
 
     pub(crate) fn rows_of_part(&self, part: &str) -> Result<Rows<'_>> {

@@ -124,6 +124,7 @@ pub mod de;
 mod edit;
 mod error;
 mod escape;
+mod file_format;
 pub mod formula;
 pub mod guide;
 mod package;
@@ -139,6 +140,7 @@ pub use cell_error::{CellError, ParseCellErrorError};
 pub use crypto::decrypt;
 pub use edit::{Editor, NewValue, TableAppend};
 pub use error::{Error, Result};
+pub use file_format::FileFormat;
 pub use package::{DefinedName, SheetInfo, SheetKind, Visibility};
 pub use read::{Cell, Range, Row, Rows, Table, TableColumn, Value, Workbook};
 

@@ -288,6 +288,30 @@ impl Workbook {
         crate::edit::save_atomically(path.as_ref(), &self.to_bytes()?)
     }
 
+    /// Writes the workbook to a file in the given format, replacing it if it exists. See
+    /// [`to_bytes_as`](Workbook::to_bytes_as).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`to_bytes_as`](Workbook::to_bytes_as), and [`Error::Io`] if the file cannot be written.
+    pub fn save_as(&mut self, path: impl AsRef<Path>, format: crate::FileFormat) -> Result<()> {
+        crate::edit::save_atomically(path.as_ref(), &self.to_bytes_as(format)?)
+    }
+
+    /// The workbook as bytes of the given format. [`FileFormat::Xlsx`](crate::FileFormat::Xlsx) is the
+    /// same as [`to_bytes`](Workbook::to_bytes).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`to_bytes`](Workbook::to_bytes), and [`Error::Unsupported`] for a format that cannot be
+    /// written, or that cannot hold something this workbook uses.
+    pub fn to_bytes_as(&mut self, format: crate::FileFormat) -> Result<Vec<u8>> {
+        match format {
+            crate::FileFormat::Xlsx => self.to_bytes(),
+            other => Err(Error::Unsupported(format!("writing {other:?} files is not supported"))),
+        }
+    }
+
     /// The workbook as `.xlsx` bytes: for an HTTP response, a database, or a test.
     ///
     /// Everything is checked against Excel's rules first, so a problem is an error here and not a

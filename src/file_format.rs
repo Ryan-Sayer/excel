@@ -1,0 +1,36 @@
+//! Which kind of file a workbook is, or is to be written as.
+
+/// A kind of spreadsheet file.
+///
+/// [`Workbook::format`](crate::Workbook::format) says which one a workbook was read from (worked out from
+/// its contents, never its name), and [`write::Workbook::to_bytes_as`](crate::write::Workbook::to_bytes_as)
+/// takes one to choose what to write.
+///
+/// ```
+/// use excel::FileFormat;
+///
+/// let bytes = excel::write::Workbook::new().to_bytes()?;
+/// assert_eq!(excel::Workbook::from_bytes(bytes)?.format(), FileFormat::Xlsx);
+/// assert_eq!(FileFormat::Xlsx.extension(), "xlsx");
+/// # Ok::<(), excel::Error>(())
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FileFormat {
+    /// Office Open XML: `.xlsx`, and `.xlsm` (the same package with macros).
+    Xlsx,
+    /// Excel 97–2003 binary workbook (BIFF8).
+    Xls,
+    /// XML Spreadsheet 2003: plain XML, usually saved with an `.xls` name.
+    Xml2003,
+}
+
+impl FileFormat {
+    /// The usual file extension, without the dot.
+    pub fn extension(self) -> &'static str {
+        match self {
+            FileFormat::Xlsx => "xlsx",
+            FileFormat::Xls | FileFormat::Xml2003 => "xls",
+        }
+    }
+}
