@@ -93,9 +93,11 @@ fn the_editor_refuses_it_plainly() {
 
 #[test]
 fn other_xml_and_text_get_a_clear_error() {
-    let err = Workbook::from_bytes(b"Section\tDate\tAmount\r\nA\t2026-11-01\t12.50\r\n".to_vec()).err().unwrap();
+    // CSV and tab-separated text are read as CSV now (see tests/csv.rs); HTML is still refused.
+    let html = b"<html><table><tr><td>Name</td><td>Amount</td></tr>\n<tr><td>Acme</td><td>12.5</td></tr></table></html>";
+    let err = Workbook::from_bytes(html.to_vec()).err().unwrap();
     assert!(err.to_string().contains("plain text"), "{err}");
-    let err = Workbook::from_bytes(b"Name,Amount\nAcme,12.5\n".to_vec()).err().unwrap();
+    let err = Workbook::from_bytes(b"No delimiter here\nor here either\n".to_vec()).err().unwrap();
     assert!(err.to_string().contains("plain text"), "{err}");
     // XML that isn't a spreadsheet is still just "not a workbook".
     assert!(Workbook::from_bytes(b"<?xml version=\"1.0\"?><html/>".to_vec()).is_err());

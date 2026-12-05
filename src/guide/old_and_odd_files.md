@@ -13,7 +13,8 @@ pick the reader to match:
 | `PK` (a zip file) | `.xlsx` or `.xlsm` | Read as a package. |
 | An OLE compound file header | `.xls` (BIFF8), or a password-protected `.xlsx` | Read as `.xls`; a password-protected one needs its password (see [Password-protected workbooks](crate::guide::passwords)). |
 | `<?xml` or `<Workbook` with Excel's spreadsheet namespace | XML Spreadsheet 2003 | Read. |
-| Readable text and nothing else | CSV, tab-separated, HTML... | [`Error::Unsupported`](crate::Error::Unsupported), saying so. |
+| Readable text with the same number of fields on every line | CSV, tab-separated | Read as CSV; see [CSV and TSV](crate::guide::csv). |
+| Other readable text | HTML, prose, a single column | [`Error::Unsupported`](crate::Error::Unsupported), saying so. |
 | Anything else | Not a workbook | [`Error::Zip`](crate::Error::Zip). |
 
 ## Excel 97–2003 `.xls` (BIFF8)
@@ -102,21 +103,35 @@ give `Error::Unsupported`.
 ## Text files with an Excel name
 
 A surprising number of "Excel exports" are CSV, tab-separated text or HTML tables saved with an `.xls` or
-`.xlsx` name, because Excel opens them anyway. They are not workbooks. Rather than report a
-confusing zip error, the crate recognises text (valid UTF-8 with no control characters other than tabs
-and line breaks) and says so:
+`.xlsx` name, because Excel opens them anyway. They are not workbooks, but the crate reads the ones it
+can: text with a clear delimiter is read as CSV, into a one-sheet workbook.
+
+```rust
+use excel::{FileFormat, Workbook};
+
+let book = Workbook::from_bytes(b"Name,Amount\nPen,12.5\n".to_vec())?;
+assert_eq!(book.format(), FileFormat::Csv);
+assert_eq!(book.range("Sheet1")?.get(1, 1).as_f64(), Some(12.5));
+# Ok::<(), excel::Error>(())
+```
+
+"Clear" means valid UTF-8 text (or UTF-16 with a byte order mark) whose first lines all have the same
+number of fields, two or more, split by a comma, semicolon, tab or `|`, and that does not start with
+`<`. Anything else that is readable text, such as an HTML table, prose, or a file of one column, is
+refused with an [`Error::Unsupported`](crate::Error::Unsupported) that says it is plain text:
 
 ```rust
 use excel::{Error, Workbook};
 
-let err = Workbook::from_bytes(b"Name,Amount\nPen,12.5\n".to_vec()).err().unwrap();
+let err = Workbook::from_bytes(b"<table><tr><td>a</td><td>b</td></tr>\n<tr><td>c</td><td>d</td></tr></table>".to_vec()).err().unwrap();
 assert!(matches!(err, Error::Unsupported(_)));
 assert!(err.to_string().contains("plain text"));
 ```
 
-The same message is given for an HTML table (it is text too). Read CSV and similar with a CSV reader.
-A text file in a legacy encoding, or one with odd control characters, is not recognised as text and
-gives an [`Error::Zip`](crate::Error::Zip) instead.
+For text the crate will not guess at, or to set the delimiter, encoding or decimal comma yourself, use
+[`Workbook::from_csv`](crate::Workbook::from_csv); the [CSV and TSV chapter](crate::guide::csv) has
+the details. A text file in Windows-1252 or with odd control characters is not taken for text by plain
+`open` and gives an [`Error::Zip`](crate::Error::Zip); `from_csv` reads the first kind.
 
 ## What is not supported
 
@@ -125,7 +140,7 @@ gives an [`Error::Zip`](crate::Error::Zip) instead.
 | `.xlsb` (Excel binary workbook) | Not read. The file is a zip package, so it opens, but its sheets are binary and are not understood: **you get a workbook with no sheets**, not an error. Check `sheet_names()` is not empty, or save the file as `.xlsx`. |
 | Excel 5.0 and 95 `.xls` (BIFF5) | [`Error::Unsupported`](crate::Error::Unsupported): save it as `.xlsx`. |
 | `.ods` (OpenDocument) | [`Error::MissingPart`](crate::Error::MissingPart) for `xl/workbook.xml`: it is a zip package, but not an Office Open XML one. |
-| `.csv`, `.tsv`, `.html` | [`Error::Unsupported`](crate::Error::Unsupported), as above. |
+| `.html` saved as `.xls` | [`Error::Unsupported`](crate::Error::Unsupported), as above. |
 | Writing a password-protected `.xls`, XOR-obfuscated `.xls` | Not supported. Writing a password-protected `.xlsx` or `.xlsm` is (`save_with_password`); see [Password-protected workbooks](crate::guide::passwords). |
 | Editing anything but `.xlsx` and `.xlsm` | [`Error::Unsupported`](crate::Error::Unsupported). |
 

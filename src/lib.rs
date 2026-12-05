@@ -3,7 +3,8 @@
 //! This crate does three jobs with one set of types:
 //!
 //! - [`Workbook`] **reads** `.xlsx` and `.xlsm` files (and old `.xls` and "XML Spreadsheet 2003"
-//!   files): values, dates, formulas, tables, defined names and merged cells. [`Workbook::rows`]
+//!   files, and CSV or tab-separated text): values, dates, formulas, tables, defined names and merged
+//!   cells. [`Workbook::rows`]
 //!   streams a sheet so a huge one never sits in memory whole; [`Workbook::range`] loads a sheet
 //!   into a grid.
 //! - [`write::Workbook`] **writes** new workbooks: formats, tables with calculated columns,
@@ -81,6 +82,7 @@
 //! - [Reading](guide::reading), [rows into structs with serde](guide::serde), [chrono dates](guide::chrono_dates)
 //! - [Writing](guide::writing)
 //! - [Editing](guide::editing)
+//! - [CSV and TSV](guide::csv)
 //! - [Old and odd files](guide::old_and_odd_files)
 //! - [Password-protected workbooks](guide::passwords)
 //! - [Errors](guide::errors)
@@ -106,6 +108,7 @@
 //! | write a new workbook | [`write::Workbook`], [`write::Worksheet`], [`write::Format`] |
 //! | change an existing workbook | [`Editor`] |
 //! | work with addresses like `B3:D9` | [`Area`], [`cell`] |
+//! | read or write CSV and TSV | [`Workbook::from_csv`], [`Range::to_csv`], [`CsvOptions`], [`CsvWriteOptions`] |
 //! | convert dates | [`date`] |
 //! | convert formulas between what you type and what the file stores | [`formula`] |
 //! | match on an error value such as `#N/A` | [`CellError`] |
@@ -118,6 +121,7 @@ pub mod cell;
 mod cell_error;
 #[cfg(feature = "encryption")]
 mod crypto;
+mod csv;
 pub mod date;
 #[cfg(feature = "serde")]
 pub mod de;
@@ -138,6 +142,7 @@ pub use cell::Area;
 pub use cell_error::{CellError, ParseCellErrorError};
 #[cfg(feature = "encryption")]
 pub use crypto::{decrypt, encrypt};
+pub use csv::{CsvEncoding, CsvOptions, CsvQuoting, CsvWriteOptions, DateFormat, LineEnding};
 pub use edit::{Editor, NewValue, TableAppend};
 pub use error::{Error, Result};
 pub use file_format::FileFormat;

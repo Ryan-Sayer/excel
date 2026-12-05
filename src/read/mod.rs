@@ -13,7 +13,7 @@ pub use range::Range;
 pub use rows::{Cell, Row, Rows};
 pub(crate) use rows::{RawCell, Slot};
 pub(crate) use strings::SharedStrings;
-pub(crate) use styles::Styles;
+pub(crate) use styles::{Styles, code_is_date};
 
 use crate::cell::Area;
 use crate::cell_error::CellError;
@@ -237,8 +237,9 @@ impl Table {
 /// [`range`](Workbook::range) (the whole sheet as a grid) or [`range_in`](Workbook::range_in) (part of
 /// it). The whole file is held in memory while the `Workbook` lives. Reading never changes the file.
 ///
-/// It reads `.xlsx` and `.xlsm`, and also Excel 97–2003 `.xls` and "XML Spreadsheet 2003" files,
-/// through the same methods; see [Old and odd files](crate::guide::old_and_odd_files).
+/// It reads `.xlsx` and `.xlsm`, and also Excel 97–2003 `.xls`, "XML Spreadsheet 2003" files and CSV or
+/// tab-separated text, through the same methods; see [Old and odd files](crate::guide::old_and_odd_files)
+/// and [CSV and TSV](crate::guide::csv).
 ///
 /// This is the reader. The type for writing is [`write::Workbook`](crate::write::Workbook), and the
 /// one for changing a file in place is [`Editor`](crate::Editor).
@@ -273,7 +274,7 @@ pub struct Workbook {
 }
 
 impl Workbook {
-    /// Opens a workbook file: an `.xlsx`, `.xlsm`, Excel 97–2003 `.xls`, or XML Spreadsheet 2003 file.
+    /// Opens a workbook file: an `.xlsx`, `.xlsm`, Excel 97–2003 `.xls`, XML Spreadsheet 2003 or CSV file.
     /// The kind is worked out from the contents, not the file name. The whole file is read into memory.
     ///
     /// # Errors
@@ -312,13 +313,16 @@ impl Workbook {
     /// Reads a workbook already in memory.
     ///
     /// It looks at the bytes to decide what the file is: a zip package (`.xlsx`, `.xlsm`), an OLE
-    /// compound file (`.xls`), XML Spreadsheet 2003, or text. Only the package index, shared strings
+    /// compound file (`.xls`), XML Spreadsheet 2003, or text. Text with the same number of fields on every
+    /// line (two or more lines, split by a comma, semicolon, tab or `|`) is read as CSV; see
+    /// [`from_csv`](Workbook::from_csv) for control over it. Only the package index, shared strings
     /// and styles are read here; a sheet is read when you ask for it.
     ///
     /// # Errors
     ///
     /// - [`Error::Encrypted`] for a password-protected workbook.
-    /// - [`Error::Unsupported`] for plain text (CSV and the like) and for Excel 5.0/95 files.
+    /// - [`Error::Unsupported`] for plain text that is not clearly delimited (HTML, prose, a single column;
+    ///   use [`from_csv`](Workbook::from_csv) for those) and for Excel 5.0/95 files.
     /// - [`Error::Zip`], [`Error::MissingPart`] or [`Error::Xml`] for a file that is not a workbook or is
     ///   damaged.
     ///
@@ -378,9 +382,15 @@ impl Workbook {
                     format: crate::FileFormat::Xml2003,
                 });
             }
-            if looks_like_text(&bytes) {
+            let text = looks_like_text(&bytes);
+            if let Some(book) = crate::csv::open_auto(&bytes, text)? {
+                return Ok(Workbook::from_text_book(book));
+            }
+            if text {
                 return Err(Error::Unsupported(
-                    "this is plain text (such as CSV or tab-separated values) saved with an Excel file name, not a workbook".into(),
+                    "this is plain text saved with an Excel file name, not a workbook (HTML, or text with no clear delimiter; \
+                     for a CSV with one column or an odd layout, read it with Workbook::from_csv)"
+                        .into(),
                 ));
             }
         }
@@ -404,6 +414,73 @@ impl Workbook {
             xls: None,
             format: crate::FileFormat::Xlsx,
         })
+    }
+
+    /// A workbook of one sheet of CSV cells, held whole like an `.xls`.
+    fn from_text_book(book: crate::xls::XlsBook) -> Self {
+        Workbook {
+            archive: Archive::empty(),
+            sheets: book.sheets,
+            names: Vec::new(),
+            date1904: book.date1904,
+            strings: book.strings,
+            styles: book.styles,
+            xls: Some(book.data),
+            format: crate::FileFormat::Csv,
+        }
+    }
+
+    /// Reads CSV or tab-separated text into a workbook of one sheet, called `Sheet1`. Use it for text
+    /// that [`from_bytes`](Workbook::from_bytes) does not take for a spreadsheet by itself (it only
+    /// does so for text with a clear delimiter), or when you need to set the delimiter, the encoding or
+    /// the decimal comma.
+    ///
+    /// Read the sheet as usual with [`rows`](Workbook::rows), [`range`](Workbook::range) and
+    /// [`range_in`](Workbook::range_in), or [`Range::deserialize`] with the `serde` feature. The first
+    /// row is just row 1: nothing is taken to be a heading. Fields that look like numbers, booleans
+    /// and ISO dates become those types unless you turn [`CsvOptions::infer_types`](crate::CsvOptions::infer_types) off. Empty fields
+    /// are empty cells. Rows can have different lengths.
+    ///
+    /// Takes `&[u8]`, a `Vec<u8>`, or a `&str`. See [the CSV chapter](crate::guide::csv) for the
+    /// rules, including the limits: more than 1,048,576 rows or 16,384 columns is an error.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for options that cannot work (see [`CsvOptions`](crate::CsvOptions)), for bytes that are not
+    /// valid under an encoding you chose, and for a file past Excel's size.
+    ///
+    /// ```
+    /// use excel::{CsvOptions, Value, Workbook};
+    ///
+    /// let book = Workbook::from_csv("Item;Price;Due\nPen;12,50;2026-11-01\n", &CsvOptions::new().decimal_comma(true))?;
+    /// let range = book.range("Sheet1")?;
+    /// assert_eq!(range.get(1, 0), Value::Text("Pen"));
+    /// assert_eq!(range.get(1, 1), Value::Number(12.5));
+    /// assert_eq!(range.get(1, 2), Value::Date(46327.0));
+    /// assert_eq!(book.format(), excel::FileFormat::Csv);
+    /// # Ok::<(), excel::Error>(())
+    /// ```
+    pub fn from_csv(bytes: impl AsRef<[u8]>, options: &crate::CsvOptions) -> Result<Self> {
+        Ok(Self::from_text_book(crate::csv::read_csv(bytes.as_ref(), options, "Sheet1")?))
+    }
+
+    /// Opens a CSV or tab-separated file; see [`from_csv`](Workbook::from_csv). The sheet is named
+    /// after the file (`sales.csv` gives a sheet called `sales`), made to fit Excel's rules for sheet
+    /// names, or `Sheet1` if nothing is left.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] if the file cannot be read; otherwise those of [`from_csv`](Workbook::from_csv).
+    ///
+    /// ```no_run
+    /// let book = excel::Workbook::open_csv("sales.csv", &excel::CsvOptions::new())?;
+    /// let range = book.range("sales")?;
+    /// # Ok::<(), excel::Error>(())
+    /// ```
+    pub fn open_csv(path: impl AsRef<Path>, options: &crate::CsvOptions) -> Result<Self> {
+        let path = path.as_ref();
+        let name = path.file_stem().and_then(|s| s.to_str()).map_or_else(|| "Sheet1".to_string(), crate::csv::sheet_name_from_stem);
+        Ok(Self::from_text_book(crate::csv::read_csv(&std::fs::read(path)?, options, &name)?))
     }
 
     /// The sheets in tab order, with each one's name, visibility and kind. Hidden sheets are included.
@@ -490,8 +567,8 @@ impl Workbook {
         self.rows_of_part(&info.part)
     }
 
-    /// True for an Excel 97–2003 workbook (`.xls`), and also for an XML Spreadsheet 2003 file, because
-    /// both are read whole when opened and share a reader. Such a workbook has no formula text, tables
+    /// True for an Excel 97–2003 workbook (`.xls`), and also for an XML Spreadsheet 2003 file and for CSV, because
+    /// all are read whole when opened and share a reader. Such a workbook has no formula text, tables
     /// or defined names, and cannot be edited.
     pub fn is_xls(&self) -> bool {
         self.xls.is_some()

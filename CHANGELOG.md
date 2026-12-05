@@ -7,6 +7,22 @@ bumps the minor number).
 
 ## [Unreleased]
 
+### Added
+
+- **CSV and TSV.** `Workbook::from_csv` and `Workbook::open_csv` read delimited text into a one-sheet
+  workbook (`FileFormat::Csv`), with `CsvOptions`: delimiter (found automatically from `,` `;` tab
+  and `|`, or fixed), quote, type inference (numbers, booleans, ISO dates; IDs with leading zeros and
+  long digit strings stay text), decimal comma, and encoding (UTF-8 with or without a mark, UTF-16,
+  Windows-1252 fallback). `Workbook::open` and `from_bytes` now read clearly delimited text and UTF-16
+  text with a byte order mark as CSV instead of refusing it; HTML and unclear text are still refused.
+  More than 1,048,576 rows or 16,384 columns is `Error::Invalid`.
+- `Range::to_csv` and `Range::write_csv`, with `CsvWriteOptions`: delimiter, quote, quoting style,
+  line ending, UTF-8 byte order mark (`CsvWriteOptions::for_excel`), date format, decimal comma and an
+  opt-in guard against CSV formula injection. Works for ranges read from every input format.
+- `write::Workbook::to_bytes_as(FileFormat::Csv)` for a one-sheet workbook, and
+  `sheet_to_csv_bytes` and `save_sheet_csv` to pick a sheet and the options.
+- A guide chapter, "CSV and TSV".
+
 ## [0.2.1] - 2026-12-03
 
 ### Security

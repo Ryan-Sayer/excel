@@ -236,6 +236,11 @@ impl<'wb> Range<'wb> {
         Ok(range)
     }
 
+    /// Whether the workbook this range came from counts dates from 1904.
+    pub(crate) fn date1904(&self) -> bool {
+        self.workbook.is_1904()
+    }
+
     fn index(&self, row: u32, col: u16) -> Option<usize> {
         let a = self.area?;
         a.contains(row, col).then(|| (row - a.first_row) as usize * a.width() as usize + (col - a.first_col) as usize)

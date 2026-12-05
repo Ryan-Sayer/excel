@@ -107,8 +107,12 @@ while let Some(row) = rows.next_row()? {
   (937,569 cells), and every value matched.
 - **Read "XML Spreadsheet 2003" files**, the plain-XML format many bank, payroll and accounting
   exports still save with an `.xls` name (calamine can't open these). Same `open`, `rows` and
-  `range`: values, dates, number formats, merged cells and hidden sheets. A CSV or tab-separated file
-  saved with an Excel name gets a clear error saying so.
+  `range`: values, dates, number formats, merged cells and hidden sheets.
+- **Read and write CSV and TSV.** Text with a clear delimiter opens like any workbook (a CSV saved with
+  an Excel name too), or `Workbook::from_csv` gives you the delimiter, encoding (UTF-8, UTF-16,
+  Windows-1252), decimal comma and type inference. `Range::to_csv` writes any range, from any input
+  format, with Excel's byte order mark, quoting and a CSV-injection guard when you ask. See the guide's
+  CSV chapter.
 - **Open password-protected workbooks** (the `encryption` feature, on by default):
   `Workbook::open_with_password(path, "secret")` reads `.xlsx`, `.xlsm` and `.xls` files locked by
   Excel 2007 and later, and Excel 97 to 2003 (RC4). A file Excel opens without asking (its built-in
@@ -153,6 +157,7 @@ while let Some(row) = rows.next_row()? {
 - `.xlsb` files and Excel 95 `.xls` files
 - Writing a password-protected `.xls`, and the oldest `.xls` lock (XOR obfuscation)
 - Totals rows when adding to a table
+- More than one sheet in a CSV (a CSV is one sheet; pick which with `sheet_to_csv_bytes`)
 - Formulas and tables from `.xls` files, and editing `.xls`
 - It doesn't calculate formulas. A cell shows the result stored in the file, and Excel recalculates
   when it opens a file the writer or the editor made.

@@ -35,7 +35,7 @@ in different places so you can tell them apart:
 
 | Type | Does | Use it when |
 | --- | --- | --- |
-| [`Workbook`](crate::Workbook) (in the crate root) | Reads `.xlsx`, `.xlsm`, `.xls` and XML Spreadsheet 2003 files. | You want the values, formulas, tables or names in a file. |
+| [`Workbook`](crate::Workbook) (in the crate root) | Reads `.xlsx`, `.xlsm`, `.xls`, XML Spreadsheet 2003 and CSV files. | You want the values, formulas, tables or names in a file. |
 | [`Workbook`](crate::write::Workbook) in `excel::write` | Builds a new `.xlsx` from nothing. | You are making a report, an export or a template. |
 | [`Editor`](crate::Editor) | Changes an existing `.xlsx`: append table rows, set cells. | The workbook is someone's real file, with formatting, pivot tables or macros you must not lose. |
 

@@ -331,6 +331,11 @@ impl Styles {
         &self.formats[id.0 as usize]
     }
 
+    /// Whether a cell style shows its number as a date or time.
+    pub fn is_date(&self, style: u32) -> bool {
+        self.formats.get(style as usize).and_then(|f| f.num_format.as_deref()).is_some_and(crate::read::code_is_date)
+    }
+
     /// Excel repairs a file whose font name is empty or over 31 characters or whose number format is
     /// over 255.
     pub fn check(&self) -> Result<()> {

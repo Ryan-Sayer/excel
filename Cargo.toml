@@ -3,11 +3,11 @@ name = "excel"
 version = "0.2.1"
 edition = "2024"
 rust-version = "1.88"
-description = "Read, write and edit Excel workbooks (.xlsx, .xlsm, .xls) in pure Rust. Edits keep everything else in the file untouched."
+description = "Read, write and edit Excel workbooks (.xlsx, .xlsm, .xls) in pure Rust, and read and write CSV. Edits keep everything else in the file untouched."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Ryan-Sayer/excel"
 readme = "README.md"
-keywords = ["excel", "xlsx", "xls", "spreadsheet", "workbook"]
+keywords = ["excel", "xlsx", "xls", "csv", "spreadsheet"]
 categories = ["parser-implementations", "encoding"]
 exclude = ["tests/private/*", "fuzz/"]
 
