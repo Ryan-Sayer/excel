@@ -23,6 +23,9 @@ pub enum FileFormat {
     Xls,
     /// XML Spreadsheet 2003: plain XML, usually saved with an `.xls` name.
     Xml2003,
+    /// Comma-separated (or tab, semicolon or pipe-separated) text: `.csv`, `.tsv`, `.txt`. A workbook
+    /// read from one has a single sheet. See [CSV and TSV](crate::guide::csv).
+    Csv,
 }
 
 impl FileFormat {
@@ -31,6 +34,7 @@ impl FileFormat {
         match self {
             FileFormat::Xlsx => "xlsx",
             FileFormat::Xls | FileFormat::Xml2003 => "xls",
+            FileFormat::Csv => "csv",
         }
     }
 }

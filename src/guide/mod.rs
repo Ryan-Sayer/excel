@@ -12,6 +12,7 @@
 //! | [`chrono_dates`] | Dates as `chrono` types |
 //! | [`writing`] | New workbooks: formats, tables, formulas, validation, charts and the rest |
 //! | [`editing`] | Changing a workbook in place without losing anything |
+//! | [`csv`] | CSV and TSV: reading with type inference, encodings and delimiters; writing for Excel |
 //! | [`old_and_odd_files`] | `.xls`, XML Spreadsheet 2003, text with an Excel name, what is not supported |
 //! | [`passwords`] | Password-protected workbooks |
 //! | [`errors`] | Every [`Error`](crate::Error) and what to do about it |
@@ -47,6 +48,11 @@ pub mod writing {
 /// Editing an existing workbook in place.
 pub mod editing {
     #![doc = include_str!("editing.md")]
+}
+
+/// Reading and writing CSV and tab-separated text.
+pub mod csv {
+    #![doc = include_str!("csv.md")]
 }
 
 /// `.xls`, XML Spreadsheet 2003, text files with Excel names, and what is not supported.

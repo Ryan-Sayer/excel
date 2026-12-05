@@ -37,6 +37,7 @@
 //! ```
 
 mod chart;
+mod csv_out;
 mod drawing;
 mod features;
 mod format;
@@ -305,9 +306,15 @@ impl Workbook {
     ///
     /// Those of [`to_bytes`](Workbook::to_bytes), and [`Error::Unsupported`] for a format that cannot be
     /// written, or that cannot hold something this workbook uses.
+    ///
+    /// [`FileFormat::Csv`](crate::FileFormat::Csv) writes the one sheet of a workbook that has one, with
+    /// the default [`CsvWriteOptions`](crate::CsvWriteOptions): values only, no formats. With more than
+    /// one sheet it is an error; pick the sheet with [`sheet_to_csv_bytes`](Workbook::sheet_to_csv_bytes),
+    /// which also takes the options.
     pub fn to_bytes_as(&mut self, format: crate::FileFormat) -> Result<Vec<u8>> {
         match format {
             crate::FileFormat::Xlsx => self.to_bytes(),
+            crate::FileFormat::Csv => self.single_sheet_csv(),
             other => Err(Error::Unsupported(format!("writing {other:?} files is not supported"))),
         }
     }

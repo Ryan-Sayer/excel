@@ -47,7 +47,7 @@ assert!(friendly(b"hello".to_vec(), "Data").contains("Cannot read that"));
 
 - Reading rows or a range from a **sheet that is not a worksheet** (chart, dialog, macro, module).
 - A sheet whose area is **too sparse to hold as a grid**: use `rows` or `range_in`.
-- **Plain text** (CSV, TSV, HTML) saved with an Excel name; **Excel 5.0/95** files; an `.xls` or
+- **Plain text** that is not clearly CSV (HTML, prose, one column) saved with an Excel name; **Excel 5.0/95** files; an `.xls` or
   XML Spreadsheet 2003 file that cannot be read, such as one that is not UTF-8.
 - **Editing** an `.xls`; appending to a table with a **totals row**; appending where **cells already
   are**; changing the **master of a shared formula**; adding a **dynamic-array** formula to a workbook
