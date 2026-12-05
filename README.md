@@ -149,7 +149,8 @@ while let Some(row) = rows.next_row()? {
 - `.xlsb` files and Excel 95 `.xls` files
 - Writing password-protected workbooks, and the oldest `.xls` lock (XOR obfuscation)
 - Totals rows when adding to a table
-- Formulas and tables from `.xls` files, and editing `.xls`
+- Formulas and tables from `.xls` files, and editing `.xls` or `.ods`
+- Tables, charts, pictures, validation, conditional formatting, notes and hyperlinks in a written `.ods`
 - It doesn't calculate formulas. A cell shows the result stored in the file, and Excel recalculates
   when it opens a file the writer or the editor made.
 

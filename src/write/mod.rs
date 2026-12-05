@@ -50,12 +50,13 @@ pub use chart::{Chart, ChartKind, Grouping, Legend, Series};
 pub use features::{Hyperlink, Note};
 pub use format::{Align, BorderStyle, Color, Format, FormatId, VAlign};
 pub use image::{Image, ImageFormat};
+pub(crate) use sheet::{Cached, CellRec, Data};
 pub use sheet::{CellValue, DataValidation, Rule, Table, TableColumn, Worksheet};
 
 use crate::error::{Error, Result};
 use crate::escape::{escape, escape_into};
 use crate::zip::{Item, NewPart, par_map, write_package};
-use sheet::{Data, Prepared, render_head, render_rows, render_tail};
+use sheet::{Prepared, render_head, render_rows, render_tail};
 
 /// A sheet in the workbook, by position, given by [`Workbook::add_sheet`]. Pass it to
 /// [`Workbook::sheet`] to write into the sheet, and to [`Workbook::set_active`] and
@@ -299,7 +300,8 @@ impl Workbook {
     }
 
     /// The workbook as bytes of the given format. [`FileFormat::Xlsx`](crate::FileFormat::Xlsx) is the
-    /// same as [`to_bytes`](Workbook::to_bytes).
+    /// same as [`to_bytes`](Workbook::to_bytes). [`FileFormat::Ods`](crate::FileFormat::Ods)
+    /// writes an OpenDocument spreadsheet; see [Old and odd files](crate::guide::old_and_odd_files).
     ///
     /// # Errors
     ///
@@ -308,6 +310,30 @@ impl Workbook {
     pub fn to_bytes_as(&mut self, format: crate::FileFormat) -> Result<Vec<u8>> {
         match format {
             crate::FileFormat::Xlsx => self.to_bytes(),
+            crate::FileFormat::Ods => {
+                if self.sheets.is_empty() {
+                    self.add_sheet("Sheet1")?;
+                }
+                if self.written {
+                    return Err(Error::Unsupported("this workbook has already been written; build another to write again".into()));
+                }
+                self.check()?;
+                for ws in &mut self.sheets {
+                    ws.finish_features()?;
+                }
+                let styles = &self.styles;
+                let bytes = crate::ods::write::to_bytes(crate::ods::write::Input {
+                    sheets: &self.sheets,
+                    format: &|id| styles.get(FormatId(id)),
+                    names: &self.names,
+                    title: self.title.as_deref(),
+                    author: self.author.as_deref(),
+                    active: self.active,
+                    level: self.level,
+                })?;
+                self.written = true;
+                Ok(bytes)
+            }
             other => Err(Error::Unsupported(format!("writing {other:?} files is not supported"))),
         }
     }

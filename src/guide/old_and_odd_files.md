@@ -10,9 +10,10 @@ pick the reader to match:
 
 | The file starts with | It is | Result |
 | --- | --- | --- |
-| `PK` (a zip file) | `.xlsx` or `.xlsm` | Read as a package. |
+| `PK` (a zip file) | `.xlsx` or `.xlsm`, or an `.ods` (its first entry is `mimetype`) | Read as a package, or as OpenDocument. |
 | An OLE compound file header | `.xls` (BIFF8), or a password-protected `.xlsx` | Read as `.xls`; a password-protected one needs its password (see [Password-protected workbooks](crate::guide::passwords)). |
 | `<?xml` or `<Workbook` with Excel's spreadsheet namespace | XML Spreadsheet 2003 | Read. |
+| `<?xml` or `<office:document` naming the spreadsheet type | flat OpenDocument (`.fods`) | Read. |
 | Readable text and nothing else | CSV, tab-separated, HTML... | [`Error::Unsupported`](crate::Error::Unsupported), saying so. |
 | Anything else | Not a workbook | [`Error::Zip`](crate::Error::Zip). |
 
@@ -99,6 +100,69 @@ The file is recognised by its start: an XML declaration or a `Workbook` element,
 namespace within the first 8 KiB. It must be UTF-8 (with or without a byte order mark); other encodings
 give `Error::Unsupported`.
 
+## OpenDocument spreadsheets (`.ods`)
+
+OpenOffice, LibreOffice and Excel save `.ods`. It opens through the same `open`, `rows` and `range`;
+[`Workbook::format`](crate::Workbook::format) says `FileFormat::Ods`. Like an `.xls`, an `.ods` is read
+whole when opened, and `is_xls` is true for it (it means "read whole, no editing").
+
+```rust
+use excel::{FileFormat, Value, Workbook, write};
+
+let mut w = write::Workbook::new();
+let id = w.add_sheet("Data")?;
+w.sheet(id).write(0, 0, "Item", None)?.write(0, 1, 12.5, None)?;
+w.sheet(id).formula(1, 1, "=SUM(B1:B1)", None, 12.5)?;
+let bytes = w.to_bytes_as(FileFormat::Ods)?;
+
+let book = Workbook::from_bytes(bytes)?;
+assert_eq!(book.format(), FileFormat::Ods);
+let range = book.range_with_formulas("Data")?;
+assert_eq!(range.get(0, 1), Value::Number(12.5));
+assert_eq!(range.formula(1, 1), Some("SUM(B1:B1)"));
+# Ok::<(), excel::Error>(())
+```
+
+What you get when reading:
+
+- **Values** by their type: numbers, percentages and currency as numbers; dates and times as
+  `Value::Date`; booleans; text, with line breaks, tabs and runs of spaces kept; error values.
+- **Formulas**, converted from OpenFormula to Excel text (`of:=SUM([.A1:.B2];[Sheet2.C3])` becomes
+  `SUM(A1:B2,Sheet2!C3)`). The common forms are converted; a formula in another dialect, or one this
+  doesn't understand, is given as written minus its prefix. Read them with `range_with_formulas`.
+- **Number formats**, rebuilt as Excel codes from the file's number styles, so
+  [`number_format`](crate::Workbook::number_format) says `0.0%`, `dd/mm/yyyy` and the like. Colours and
+  conditions in a format are not kept.
+- **Merged cells**, **hidden sheets** and **named ranges** ([`defined_names`](crate::Workbook::defined_names)).
+- The 1904 date system, if the file asks for it.
+
+Empty cells are not cells: the million empty rows and thousand empty columns a file lists after its
+data cost nothing, and cells with only a format are skipped. A cell or row repeated many times is
+spelled out, up to a limit (a few million cells in all); a crafted file that asks for more is an
+`Error::Unsupported`. Text over 1 MB in one cell is refused too. Styles, tables, charts and pictures
+are not read. Only `.ods` and `.fods` are read: other OpenDocument files (text, slides) say what they
+are in an `Error::Unsupported`.
+
+### Writing an `.ods`
+
+[`write::Workbook::to_bytes_as`](crate::write::Workbook::to_bytes_as) and
+[`save_as`](crate::write::Workbook::save_as) with `FileFormat::Ods` write sheets, numbers, text,
+booleans, dates (by their format), errors, formulas (Excel text to OpenFormula, with the stored result),
+number formats, fonts, bold, italic, underline, strikeout, colours, fills, borders, alignment, wrapping,
+merged cells, column widths, row heights, hidden rows, columns and sheets, and workbook-wide defined
+names. Freeze panes, zoom, hidden gridlines and tab colours are written too, but Excel ignores them
+when it opens an `.ods`; LibreOffice uses them.
+
+What it will not write is an `Error::Unsupported` that names it, and the workbook is not used up:
+tables, conditional formatting, data validation, hyperlinks, notes, pictures and charts, autofilters,
+rich text, dynamic array formulas, sheet-level defined names, the fill and centre-across alignments,
+number formats with a condition, a zero section, or a fraction, formulas that use table references,
+and text with control characters. Values typed into the covered cells of a merged area are dropped,
+as Excel drops them.
+
+Files written this way were opened in Excel to check values, formats, merges, sizes and hidden rows.
+Excel computes a formula cell with no stored result, but give one anyway for other readers.
+
 ## Text files with an Excel name
 
 A surprising number of "Excel exports" are CSV, tab-separated text or HTML tables saved with an `.xls` or
@@ -124,7 +188,6 @@ gives an [`Error::Zip`](crate::Error::Zip) instead.
 | --- | --- |
 | `.xlsb` (Excel binary workbook) | Not read. The file is a zip package, so it opens, but its sheets are binary and are not understood: **you get a workbook with no sheets**, not an error. Check `sheet_names()` is not empty, or save the file as `.xlsx`. |
 | Excel 5.0 and 95 `.xls` (BIFF5) | [`Error::Unsupported`](crate::Error::Unsupported): save it as `.xlsx`. |
-| `.ods` (OpenDocument) | [`Error::MissingPart`](crate::Error::MissingPart) for `xl/workbook.xml`: it is a zip package, but not an Office Open XML one. |
 | `.csv`, `.tsv`, `.html` | [`Error::Unsupported`](crate::Error::Unsupported), as above. |
 | Writing password-protected workbooks, XOR-obfuscated `.xls` | Not supported; see [Password-protected workbooks](crate::guide::passwords). |
 | Editing anything but `.xlsx` and `.xlsm` | [`Error::Unsupported`](crate::Error::Unsupported). |

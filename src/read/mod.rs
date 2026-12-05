@@ -237,8 +237,8 @@ impl Table {
 /// [`range`](Workbook::range) (the whole sheet as a grid) or [`range_in`](Workbook::range_in) (part of
 /// it). The whole file is held in memory while the `Workbook` lives. Reading never changes the file.
 ///
-/// It reads `.xlsx` and `.xlsm`, and also Excel 97–2003 `.xls` and "XML Spreadsheet 2003" files,
-/// through the same methods; see [Old and odd files](crate::guide::old_and_odd_files).
+/// It reads `.xlsx` and `.xlsm`, and also Excel 97–2003 `.xls`, "XML Spreadsheet 2003" and OpenDocument
+/// `.ods` files, through the same methods; see [Old and odd files](crate::guide::old_and_odd_files).
 ///
 /// This is the reader. The type for writing is [`write::Workbook`](crate::write::Workbook), and the
 /// one for changing a file in place is [`Editor`](crate::Editor).
@@ -378,6 +378,9 @@ impl Workbook {
                     format: crate::FileFormat::Xml2003,
                 });
             }
+            if crate::ods::is_flat(&bytes) {
+                return Ok(Self::from_ods(crate::ods::read_flat(&bytes)?));
+            }
             if looks_like_text(&bytes) {
                 return Err(Error::Unsupported(
                     "this is plain text (such as CSV or tab-separated values) saved with an Excel file name, not a workbook".into(),
@@ -385,6 +388,9 @@ impl Workbook {
             }
         }
         let archive = Archive::new(bytes)?;
+        if archive.contains("mimetype") && crate::ods::is_package(&archive)? {
+            return Ok(Self::from_ods(crate::ods::read_package(&archive)?));
+        }
         let wb = read_workbook(&archive)?;
         let strings = match wb.rels.iter().find(|r| r.is("sharedStrings")) {
             Some(rel) if archive.contains(&rel.target) => SharedStrings::parse(&archive.read_xml(&rel.target)?)?,
@@ -404,6 +410,20 @@ impl Workbook {
             xls: None,
             format: crate::FileFormat::Xlsx,
         })
+    }
+
+    /// A workbook read whole from an `.ods`, held the way an `.xls` is.
+    fn from_ods(book: crate::ods::OdsBook) -> Self {
+        Workbook {
+            archive: Archive::empty(),
+            sheets: book.book.sheets,
+            names: book.names,
+            date1904: book.book.date1904,
+            strings: book.book.strings,
+            styles: book.book.styles,
+            xls: Some(book.book.data),
+            format: crate::FileFormat::Ods,
+        }
     }
 
     /// The sheets in tab order, with each one's name, visibility and kind. Hidden sheets are included.
@@ -491,8 +511,9 @@ impl Workbook {
     }
 
     /// True for an Excel 97–2003 workbook (`.xls`), and also for an XML Spreadsheet 2003 file, because
-    /// both are read whole when opened and share a reader. Such a workbook has no formula text, tables
-    /// or defined names, and cannot be edited.
+    /// both are read whole when opened and share a reader. An `.ods` is read the same way.
+    /// Such a workbook has no tables and cannot be edited; an `.xls` has no formula text or defined names
+    /// either, but an `.ods` does.
     pub fn is_xls(&self) -> bool {
         self.xls.is_some()
     }

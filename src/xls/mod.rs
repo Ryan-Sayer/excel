@@ -50,6 +50,8 @@ pub(crate) struct XlsSheets {
     /// Each sheet's merged areas.
     pub merges: Vec<Vec<Area>>,
     pub text: String,
+    /// Formula text, for the formats that have it (`.ods`); cells point into it.
+    pub formulas: String,
 }
 
 /// What opening an `.xls` gives the [`Workbook`](crate::Workbook).

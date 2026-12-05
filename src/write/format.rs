@@ -129,22 +129,22 @@ impl BorderStyle {
 /// [writing chapter](crate::guide::writing) says which.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Format {
-    font_name: Option<String>,
+    pub(crate) font_name: Option<String>,
     /// Point size in hundredths.
-    font_size: Option<u32>,
-    bold: bool,
-    italic: bool,
-    underline: bool,
-    strike: bool,
-    font_color: Option<Color>,
-    fill: Option<Color>,
-    num_format: Option<String>,
-    align: Option<Align>,
-    valign: Option<VAlign>,
-    wrap: bool,
-    indent: u8,
-    border: Option<(BorderStyle, Option<Color>)>,
-    border_bottom: Option<(BorderStyle, Option<Color>)>,
+    pub(crate) font_size: Option<u32>,
+    pub(crate) bold: bool,
+    pub(crate) italic: bool,
+    pub(crate) underline: bool,
+    pub(crate) strike: bool,
+    pub(crate) font_color: Option<Color>,
+    pub(crate) fill: Option<Color>,
+    pub(crate) num_format: Option<String>,
+    pub(crate) align: Option<Align>,
+    pub(crate) valign: Option<VAlign>,
+    pub(crate) wrap: bool,
+    pub(crate) indent: u8,
+    pub(crate) border: Option<(BorderStyle, Option<Color>)>,
+    pub(crate) border_bottom: Option<(BorderStyle, Option<Color>)>,
 }
 
 impl Format {

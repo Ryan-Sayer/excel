@@ -23,6 +23,8 @@ pub enum FileFormat {
     Xls,
     /// XML Spreadsheet 2003: plain XML, usually saved with an `.xls` name.
     Xml2003,
+    /// OpenDocument spreadsheet: `.ods` (and the flat `.fods` XML form, which is read the same way).
+    Ods,
 }
 
 impl FileFormat {
@@ -31,6 +33,7 @@ impl FileFormat {
         match self {
             FileFormat::Xlsx => "xlsx",
             FileFormat::Xls | FileFormat::Xml2003 => "xls",
+            FileFormat::Ods => "ods",
         }
     }
 }
