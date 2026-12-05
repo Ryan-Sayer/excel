@@ -436,6 +436,8 @@ pub struct Rows<'wb> {
     source: Option<PartReader<'wb>>,
     /// For an `.xls` sheet: which sheet, and the next of its rows.
     xls: Option<(usize, usize)>,
+    /// For an `.xlsb` sheet: the record reader that hands out its rows.
+    xlsb: Option<crate::xlsb::sheet::SheetReader<'wb>>,
     buf: Vec<u8>,
     start: usize,
     eof: bool,
@@ -453,6 +455,7 @@ impl<'wb> Rows<'wb> {
             part,
             source: Some(source),
             xls: None,
+            xlsb: None,
             buf: Vec::with_capacity(WINDOW * 2),
             start: 0,
             eof: false,
@@ -471,6 +474,26 @@ impl<'wb> Rows<'wb> {
             part,
             source: None,
             xls: Some((sheet, 0)),
+            xlsb: None,
+            buf: Vec::new(),
+            start: 0,
+            eof: true,
+            phase: Phase::Done,
+            row_open: Vec::new(),
+            row_close: Vec::new(),
+            parser: RowParser::new(&workbook.styles, Vec::new(), false),
+            dimension: None,
+        }
+    }
+
+    /// The rows of an `.xlsb` sheet, read from its part as they are asked for.
+    pub(crate) fn xlsb(workbook: &'wb Workbook, part: String, source: PartReader<'wb>) -> Self {
+        Rows {
+            workbook,
+            part,
+            source: None,
+            xls: None,
+            xlsb: Some(crate::xlsb::sheet::SheetReader::new(source)),
             buf: Vec::new(),
             start: 0,
             eof: true,
@@ -495,6 +518,9 @@ impl<'wb> Rows<'wb> {
     /// are as the file stores them; see [`formula::to_display`](crate::formula::to_display).
     pub fn with_formulas(mut self, yes: bool) -> Self {
         self.parser.want_formulas = yes;
+        if let Some(x) = self.xlsb.as_mut() {
+            x.sink.want_formulas = yes;
+        }
         self
     }
 
@@ -587,6 +613,9 @@ impl<'wb> Rows<'wb> {
     /// [`Error::Zip`](crate::Error::Zip) if the sheet's compressed data is damaged. After an error,
     /// stop reading.
     pub fn next_row(&mut self) -> Result<Option<Row<'_>>> {
+        if self.xlsb.is_some() {
+            return self.next_row_xlsb();
+        }
         if let Some((sheet, next)) = self.xls.as_mut() {
             let workbook = self.workbook;
             let Some(data) = workbook.xls.as_ref() else { return Ok(None) };
@@ -613,6 +642,14 @@ impl<'wb> Rows<'wb> {
             formulas: &self.parser.formulas,
             workbook: self.workbook,
         }))
+    }
+
+    fn next_row_xlsb(&mut self) -> Result<Option<Row<'_>>> {
+        let workbook = self.workbook;
+        let (Some(x), Some(ctx)) = (self.xlsb.as_mut(), workbook.xlsb.as_ref()) else { return Ok(None) };
+        let Some(index) = x.next_row(&workbook.styles, ctx)? else { return Ok(None) };
+        self.dimension = x.dimension;
+        Ok(Some(Row { index, cells: &x.sink.cells, text: &x.sink.text, formulas: &x.sink.formulas, workbook }))
     }
 
     /// The next run of whole rows, about `size` bytes of XML, for parsing elsewhere. `None` at the end.

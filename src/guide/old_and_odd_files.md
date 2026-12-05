@@ -1,8 +1,8 @@
 # Old and odd files
 
-Most workbooks are `.xlsx` or `.xlsm`. This chapter covers the others: old `.xls` files, the plain-XML
-files banks and accountants still call `.xls`, text that is pretending to be a workbook, and the
-formats the crate does not read.
+Most workbooks are `.xlsx` or `.xlsm`. This chapter covers the others: Excel binary `.xlsb` files, old
+`.xls` files, the plain-XML files banks and accountants still call `.xls`, text that is pretending to be
+a workbook, and the formats the crate does not read.
 
 [`Workbook::open`](crate::Workbook::open), [`from_bytes`](crate::Workbook::from_bytes) and
 [`from_reader`](crate::Workbook::from_reader) look at the **contents** of a file, never its name, and
@@ -11,7 +11,8 @@ pick the reader to match:
 | The file starts with | It is | Result |
 | --- | --- | --- |
 | `PK` (a zip file) | `.xlsx` or `.xlsm` | Read as a package. |
-| An OLE compound file header | `.xls` (BIFF8), or a password-protected `.xlsx` | Read as `.xls`; a password-protected one needs its password (see [Password-protected workbooks](crate::guide::passwords)). |
+| `PK`, with a binary workbook part (`xl/workbook.bin`) | `.xlsb` | Read; see below. |
+| An OLE compound file header | `.xls` (BIFF8), or a password-protected `.xlsx` or `.xlsb` | Read as `.xls`; a password-protected one needs its password (see [Password-protected workbooks](crate::guide::passwords)). |
 | `<?xml` or `<Workbook` with Excel's spreadsheet namespace | XML Spreadsheet 2003 | Read. |
 | Readable text and nothing else | CSV, tab-separated, HTML... | [`Error::Unsupported`](crate::Error::Unsupported), saying so. |
 | Anything else | Not a workbook | [`Error::Zip`](crate::Error::Zip). |
@@ -62,6 +63,54 @@ What you do not get:
 An `.xls` is read **whole when it is opened** (the format is a single stream of records and rarely
 more than a few megabytes), so `rows` over an `.xls` does not stream, and `range` reads on one core.
 The values are the same either way.
+
+## Excel binary workbooks (`.xlsb`)
+
+An `.xlsb` is a zip package like an `.xlsx`, but its parts hold binary records instead of XML. People
+use it for big workbooks. It opens through the same [`Workbook`](crate::Workbook), and you read it with
+the same [`rows`](crate::Workbook::rows), [`range`](crate::Workbook::range) and
+[`range_in`](crate::Workbook::range_in). [`Workbook::format`](crate::Workbook::format) says
+[`FileFormat::Xlsb`](crate::FileFormat::Xlsb).
+
+```rust,no_run
+use excel::{FileFormat, Workbook};
+
+let book = Workbook::open("big-ledger.xlsb")?;
+assert_eq!(book.format(), FileFormat::Xlsb);
+let mut rows = book.rows("Ledger")?; // streamed, a row at a time
+while let Some(row) = rows.next_row()? {
+    println!("{}: {}", row.index, row.get(0).to_text());
+}
+# Ok::<(), excel::Error>(())
+```
+
+What you get from an `.xlsb`:
+
+- **Values**: numbers, text, booleans and error values. A formula cell gives its last calculated result.
+- **Dates**: a number whose cell format is a date format is a `Value::Date`, and
+  [`is_1904`](crate::Workbook::is_1904) reports the file's date system.
+- **Number formats**: [`Workbook::number_format`](crate::Workbook::number_format) works. Excel may
+  spell a format with escapes (`dd\ mmm\ yyyy`) where the `.xlsx` had `dd mmm yyyy`.
+- **Merged cells**, **defined names** (global and sheet-local), and **sheet names, visibility and kind**.
+- **Formula text.** [`range_with_formulas`](crate::Workbook::range_with_formulas) and
+  [`Rows::with_formulas`](crate::Rows::with_formulas) give each formula as A1 text, shared and array
+  formulas spelled out per cell. A formula that uses something the reader cannot spell (array constants,
+  table references, references into another workbook, functions Excel keeps as add-ins) has `formula`
+  `None`, and its value is still read. Spaces around operators are not kept.
+- **Password-protected `.xlsb` files** open with their password; see
+  [Password-protected workbooks](crate::guide::passwords).
+
+What you do not get:
+
+- **Tables**: [`tables`](crate::Workbook::tables) is empty.
+- **Editing.** [`Editor`](crate::Editor) refuses an `.xlsb` with `Error::Unsupported`. Save it as
+  `.xlsx` in Excel first.
+
+Only the workbook part, shared strings and styles are read when the file is opened. A sheet is read as
+you ask for it: `rows` inflates the sheet's part a window at a time and hands out one row at a time, so a
+huge `.xlsb` sheet is read in flat memory. `range` reads the same way on one core (an `.xlsx` is read on
+every core), and `merged_cells` reads the sheet's part again. Every length in the file is checked against
+the bytes that are there, so a damaged or crafted file gives an error, not a panic or a huge allocation.
 
 ## XML Spreadsheet 2003
 
@@ -122,12 +171,11 @@ gives an [`Error::Zip`](crate::Error::Zip) instead.
 
 | Format | What happens |
 | --- | --- |
-| `.xlsb` (Excel binary workbook) | Not read. The file is a zip package, so it opens, but its sheets are binary and are not understood: **you get a workbook with no sheets**, not an error. Check `sheet_names()` is not empty, or save the file as `.xlsx`. |
 | Excel 5.0 and 95 `.xls` (BIFF5) | [`Error::Unsupported`](crate::Error::Unsupported): save it as `.xlsx`. |
 | `.ods` (OpenDocument) | [`Error::MissingPart`](crate::Error::MissingPart) for `xl/workbook.xml`: it is a zip package, but not an Office Open XML one. |
 | `.csv`, `.tsv`, `.html` | [`Error::Unsupported`](crate::Error::Unsupported), as above. |
 | Writing password-protected workbooks, XOR-obfuscated `.xls` | Not supported; see [Password-protected workbooks](crate::guide::passwords). |
-| Editing anything but `.xlsx` and `.xlsm` | [`Error::Unsupported`](crate::Error::Unsupported). |
+| Editing anything but `.xlsx` and `.xlsm` (`.xls`, `.xlsb`) | [`Error::Unsupported`](crate::Error::Unsupported). |
 
 Within an `.xlsx`, the reader handles both the "transitional" and "strict" Office Open XML
 namespaces, ZIP64 packages, part names with odd case or slashes, and the many small variations other

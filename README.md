@@ -102,6 +102,10 @@ while let Some(row) = rows.next_row()? {
   `Row::deserialize` does the same while streaming a sheet too big for memory.
 - **Cell errors are a type**, `CellError`, so you match `CellError::NotAvailable` instead of
   comparing `"#N/A"` strings. The `chrono` feature turns dates into chrono types.
+- **Read `.xlsb` files** (Excel binary workbooks) through the same `open`, `rows` and `range`: values,
+  dates, number formats, merged cells, defined names, sheet kinds and formulas as text. `rows` streams a
+  sheet straight from the file, so a big `.xlsb` does not have to fit in memory. Checked cell by cell
+  against the `.xlsx` Excel saved it from.
 - **Read old `.xls` files** (Excel 97 to 2003) through the same `open`, `rows` and `range`. You get
   values, dates, merged cells and sheet names. Checked against calamine on 271 real workbooks
   (937,569 cells), and every value matched.
@@ -110,7 +114,7 @@ while let Some(row) = rows.next_row()? {
   `range`: values, dates, number formats, merged cells and hidden sheets. A CSV or tab-separated file
   saved with an Excel name gets a clear error saying so.
 - **Open password-protected workbooks** (the `encryption` feature, on by default):
-  `Workbook::open_with_password(path, "secret")` reads `.xlsx`, `.xlsm` and `.xls` files locked by
+  `Workbook::open_with_password(path, "secret")` reads `.xlsx`, `.xlsm`, `.xlsb` and `.xls` files locked by
   Excel 2007 and later, and Excel 97 to 2003 (RC4). A file Excel opens without asking (its built-in
   `VelvetSweatshop` password) opens with plain `open`. `excel::decrypt` gives you the unlocked file.
   `Editor::open_with_password` edits one, but saves it **without** the password: writing encrypted
@@ -146,7 +150,7 @@ while let Some(row) = rows.next_row()? {
 
 ## What it doesn't do (yet)
 
-- `.xlsb` files and Excel 95 `.xls` files
+- Excel 95 `.xls` files, and editing `.xlsb`
 - Writing password-protected workbooks, and the oldest `.xls` lock (XOR obfuscation)
 - Totals rows when adding to a table
 - Formulas and tables from `.xls` files, and editing `.xls`

@@ -2,7 +2,7 @@
 //!
 //! This crate does three jobs with one set of types:
 //!
-//! - [`Workbook`] **reads** `.xlsx` and `.xlsm` files (and old `.xls` and "XML Spreadsheet 2003"
+//! - [`Workbook`] **reads** `.xlsx` and `.xlsm` files (and `.xlsb`, old `.xls` and "XML Spreadsheet 2003"
 //!   files): values, dates, formulas, tables, defined names and merged cells. [`Workbook::rows`]
 //!   streams a sheet so a huge one never sits in memory whole; [`Workbook::range`] loads a sheet
 //!   into a grid.
@@ -131,6 +131,7 @@ mod package;
 mod read;
 pub mod write;
 mod xls;
+mod xlsb;
 mod xml;
 mod zip;
 

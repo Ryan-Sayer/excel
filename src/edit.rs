@@ -256,6 +256,9 @@ impl Editor {
             return Err(Error::Unsupported("an Excel 97–2003 workbook (.xls) can be read but not edited; save it as .xlsx".into()));
         }
         let archive = Archive::new(bytes)?;
+        if crate::xlsb::workbook_part(&archive).is_some() {
+            return Err(crate::xlsb::not_editable());
+        }
         let wb = read_workbook(&archive)?;
         Ok(Editor { archive, wb, appends: Vec::new(), cells: Vec::new() })
     }

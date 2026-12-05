@@ -23,6 +23,8 @@ pub enum FileFormat {
     Xls,
     /// XML Spreadsheet 2003: plain XML, usually saved with an `.xls` name.
     Xml2003,
+    /// Excel binary workbook: `.xlsb`, a zip package of binary records.
+    Xlsb,
 }
 
 impl FileFormat {
@@ -31,6 +33,7 @@ impl FileFormat {
         match self {
             FileFormat::Xlsx => "xlsx",
             FileFormat::Xls | FileFormat::Xml2003 => "xls",
+            FileFormat::Xlsb => "xlsb",
         }
     }
 }

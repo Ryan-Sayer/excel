@@ -79,7 +79,7 @@ impl<'wb> Range<'wb> {
     pub(crate) fn read(workbook: &'wb Workbook, part: &str, clip: Option<Area>, formulas: bool) -> Result<Self> {
         let rows = workbook.rows_of_part(part)?.with_formulas(formulas);
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
-        if formulas || threads < 2 || workbook.is_xls() {
+        if formulas || threads < 2 || workbook.is_xls() || workbook.xlsb.is_some() {
             return Self::read_serial(rows, clip);
         }
         match Self::read_parallel(rows, clip, threads)? {
