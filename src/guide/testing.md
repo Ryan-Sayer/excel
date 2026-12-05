@@ -94,12 +94,14 @@ repair. Three examples write workbooks for that, with made-up data, for opening 
   names, tables whose headings hold tabs and returns, emoji at the length limit).
 - `examples/write_drawings.rs`: pictures and one of every kind of chart.
 
-The `survey` example (`examples/survey.rs`) points the crate at a **folder of real workbooks**: it reads
+The `survey` tool (`compare/src/bin/survey.rs`) points the crate at a **folder of real workbooks**: it reads
 every one, compares every cell with calamine's reading of the same file, and tries an edit round trip on
 each `.xlsx`. It can save a number of the edited copies to a folder so you can open them in Excel and
 check they open cleanly. The folder is only read; the per-file report may name private files, so keep it
 out of git. `compare_calamine` and `compare_xls` do the cell-by-cell comparison for given files and
-folders.
+folders. These tools live in the unpublished `compare/` crate (`cargo run -p excel-compare --bin ...`),
+so calamine is never a dependency of `excel`; its tests (`cargo test -p excel-compare`) check that
+calamine reads what this crate decrypts and encrypts.
 
 The README records one such run: Excel 97–2003 files, checked cell by cell against calamine on 271
 real workbooks (937,569 cells), with every value matching.

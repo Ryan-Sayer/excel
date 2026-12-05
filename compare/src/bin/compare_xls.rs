@@ -1,6 +1,6 @@
 //! Reads every `.xls` under the given folders with excel and with calamine and compares every cell,
 //! sheet names and the area each reader says a sheet covers. Password-protected files are counted and
-//! skipped. usage: cargo run --release --example compare_xls -- <folder> [more folders …]
+//! skipped. usage: cargo run --release -p excel-compare --bin compare_xls -- <folder> [more folders …]
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

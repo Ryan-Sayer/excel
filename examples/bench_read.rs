@@ -1,15 +1,14 @@
-//! Times reading every sheet with excel and with calamine, several runs each, and prints the
-//! median. With no arguments it builds a made-up workbook first.
+//! Times reading every sheet, several runs each, and prints the median. With no arguments it builds a
+//! made-up workbook first. Run it on the old and new build back to back to check a change doesn't slow
+//! reading. (`excel-compare`'s `bench_vs_calamine` times calamine on the same files too.)
 //!
 //! usage: cargo run --release --example bench_read -- [workbook.xlsx …]
 //!
 //! - `excel rows`: one thread, streaming every row (`Workbook::rows`).
 //! - `excel range`: the whole sheet into a grid on every core (`Workbook::range`).
-//! - `calamine`: `worksheet_range` for every sheet (one thread).
 
 use std::time::{Duration, Instant};
 
-use calamine::{Reader, Xlsx, open_workbook};
 use excel::write::{Format, Workbook as Writer};
 
 const RUNS: usize = 7;
@@ -85,14 +84,8 @@ fn main() {
             let book = excel::Workbook::open(&path).expect("excel opens it");
             book.sheet_names().iter().filter_map(|n| book.range(n).ok()).map(|r| r.height() * r.width()).sum()
         });
-        let (cal_ms, _) = time(|| {
-            let mut book: Xlsx<_> = open_workbook(&path).expect("calamine opens it");
-            let names = book.sheet_names();
-            names.iter().filter_map(|n| book.worksheet_range(n).ok()).map(|r| r.get_size().0 * r.get_size().1).sum()
-        });
         println!("  {cells} cells; median of {RUNS} runs");
         println!("  excel rows  (1 thread)  {rows_ms:8.1} ms");
         println!("  excel range (all cores) {range_ms:8.1} ms");
-        println!("  calamine    (1 thread)  {cal_ms:8.1} ms");
     }
 }

@@ -23,6 +23,11 @@ bumps the minor number).
   `sheet_to_csv_bytes` and `save_sheet_csv` to pick a sheet and the options.
 - A guide chapter, "CSV and TSV".
 
+### Changed
+
+- calamine is no longer a dev-dependency. The tools and tests that check this crate against it moved
+  to `compare/`, an unpublished crate in the same repository.
+
 ## [0.2.1] - 2026-12-03
 
 ### Security

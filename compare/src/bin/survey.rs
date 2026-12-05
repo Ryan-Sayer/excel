@@ -3,7 +3,7 @@
 //! folder is only read. Per-file results go to the report file, which can name private files, so keep
 //! it out of git.
 //!
-//! usage: cargo run --release --example survey -- <folder> <report.txt> [edited-copies-folder [how-many]]
+//! usage: cargo run --release -p excel-compare --bin survey -- <folder> <report.txt> [edited-copies-folder [how-many]]
 //!
 //! With an edited-copies folder, the first `how-many` (default 25) successful edits are saved there for
 //! opening in Excel. Delete them when done.

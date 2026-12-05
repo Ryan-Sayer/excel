@@ -1,0 +1,11 @@
+[package]
+name = "excel-compare"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+description = "Checks the excel crate against calamine. Not published: calamine is never a dependency of excel."
+
+[dependencies]
+excel = { path = "..", features = ["serde"] }
+calamine = "0.38.0"

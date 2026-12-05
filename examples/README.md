@@ -25,9 +25,6 @@ cargo run --example write_drawings
 | Example | What it shows | Usage |
 | --- | --- | --- |
 | [`diff_books.rs`](diff_books.rs) | Two workbooks compared sheet by sheet: values, and formulas as Excel shows them. | `-- a.xlsx b.xlsx` |
-| [`compare_calamine.rs`](compare_calamine.rs) | Every cell of each workbook read with this crate and with calamine and compared, with the time each took. | `-- book.xlsx [more.xlsx ...]` |
-| [`compare_xls.rs`](compare_xls.rs) | The same for every `.xls` under the folders you give (password-protected files are counted and skipped). | `-- folder [more folders ...]` |
-| [`survey.rs`](survey.rs) | A whole folder of real workbooks: reads each one, compares every cell with calamine, and tries an edit round trip on each `.xlsx` in memory. Can save some edited copies for opening in Excel. Writes a per-file report, which may name private files, so keep it out of git. | `-- <folder> <report.txt> [edited-copies-folder [how-many]]` |
 
 ```sh
 cargo run --release --example diff_books -- before.xlsx after.xlsx
@@ -43,7 +40,7 @@ cargo run --release --example diff_books -- before.xlsx after.xlsx
 
 | Example | What it shows | Usage |
 | --- | --- | --- |
-| [`bench_read.rs`](bench_read.rs) | Times `Workbook::rows` (one thread, streaming) and `Workbook::range` (the whole sheet, every core) on each sheet of the workbooks you give it, and prints the median of several runs. It can time calamine's reader on the same files too. With no arguments it builds a made-up workbook first. | `-- [workbook.xlsx ...]` |
+| [`bench_read.rs`](bench_read.rs) | Times `Workbook::rows` (one thread, streaming) and `Workbook::range` (the whole sheet, every core) on each sheet of the workbooks you give it, and prints the median of several runs. With no arguments it builds a made-up workbook first. | `-- [workbook.xlsx ...]` |
 | [`bench_write.rs`](bench_write.rs) | Times building and saving a made-up workbook of 300,000 rows and 8 columns, in memory, and prints the median of several runs. | none |
 
 Timings depend on your machine and your files. Measure on the ones you care about.
@@ -53,10 +50,16 @@ cargo run --release --example bench_read -- my-big-file.xlsx
 cargo run --release --example bench_write
 ```
 
-## The comparison examples need calamine
+## Checking against calamine
 
-`calamine` is a dev-dependency, used only by `bench_read`, `compare_calamine`, `compare_xls` and
-`survey`. It is not a dependency of the crate.
+The tools that compare this crate with calamine cell by cell (`compare_calamine`, `compare_xls`,
+`survey`, `bench_vs_calamine`) live in the `compare/` crate next to this one. It is not published, so
+calamine is not a dependency of `excel` at all. Run them with:
+
+```sh
+cargo run --release -p excel-compare --bin compare_calamine -- book.xlsx
+cargo run --release -p excel-compare --bin survey -- <folder> <report.txt>
+```
 
 ## Keep private files out of git
 

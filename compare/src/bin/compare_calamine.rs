@@ -1,5 +1,5 @@
 //! Reads every sheet of a workbook with excel and with calamine, compares every cell, and times
-//! both. usage: cargo run --release --example compare_calamine -- <workbook.xlsx> [more.xlsx …]
+//! both. usage: cargo run --release -p excel-compare --bin compare_calamine -- <workbook.xlsx> [more.xlsx …]
 
 use std::time::Instant;
 

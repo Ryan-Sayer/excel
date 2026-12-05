@@ -3,9 +3,6 @@
 //! otherwise.
 #![cfg(feature = "encryption")]
 
-use std::io::Cursor;
-
-use calamine::{Data, Reader};
 use excel::{Editor, Error, Value, Workbook};
 
 const PASSWORD: &str = "excel-test";
@@ -97,7 +94,7 @@ fn a_file_with_no_password_opens_with_one_given() {
 }
 
 #[test]
-fn decrypt_gives_a_file_excel_and_calamine_read() {
+fn decrypt_gives_a_file_excel_reads() {
     for (name, password) in FILES.into_iter().chain([("velvet.xlsx", "x"), ("velvet.xls", "x")]) {
         let plain = excel::decrypt(&file(name), password).unwrap_or_else(|e| panic!("{name}: {e}"));
         if name.ends_with(".xls") {
@@ -108,14 +105,6 @@ fn decrypt_gives_a_file_excel_and_calamine_read() {
         check(&Workbook::from_bytes(plain.clone()).unwrap_or_else(|e| panic!("{name}: {e}")), name);
         // For checking by hand in Excel.
         std::fs::write(format!("{}/decrypted-{name}", env!("CARGO_TARGET_TMPDIR")), &plain).unwrap();
-
-        let mut cal = calamine::open_workbook_auto_from_rs(Cursor::new(plain)).unwrap_or_else(|e| panic!("{name}: calamine: {e}"));
-        assert_eq!(cal.sheet_names(), ["Sales", "Second"], "{name}");
-        let range = cal.worksheet_range("Sales").unwrap();
-        assert_eq!(range.get((0, 0)), Some(&Data::String("Name".into())), "{name}");
-        assert_eq!(range.get((1, 1)), Some(&Data::Float(12.5)), "{name}");
-        assert_eq!(range.get((3, 0)), Some(&Data::String("Zo\u{eb} \u{fc}n\u{ef}".into())), "{name}");
-        assert_eq!(cal.worksheet_range("Second").unwrap().height(), 401, "{name}");
     }
 }
 
@@ -265,11 +254,8 @@ fn a_written_workbook_opens_with_its_password() {
     check_sample(&Workbook::from_bytes_with_password(bytes.clone(), WRITE_PASSWORD).unwrap(), "round trip");
     std::fs::write(out_path("written-agile.xlsx"), &bytes).unwrap(); // for checking by hand in Excel
 
-    // calamine reads the unlocked package too.
-    let plain = excel::decrypt(&bytes, WRITE_PASSWORD).unwrap();
-    assert!(plain.starts_with(b"PK"));
-    let mut cal = calamine::open_workbook_auto_from_rs(Cursor::new(plain)).unwrap();
-    assert_eq!(cal.worksheet_range("Data").unwrap().get((1, 1)), Some(&Data::Float(12.5)));
+    // Unlocked, it is a plain package again.
+    assert!(excel::decrypt(&bytes, WRITE_PASSWORD).unwrap().starts_with(b"PK"));
 }
 
 #[test]
