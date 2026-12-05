@@ -237,9 +237,9 @@ impl Table {
 /// [`range`](Workbook::range) (the whole sheet as a grid) or [`range_in`](Workbook::range_in) (part of
 /// it). The whole file is held in memory while the `Workbook` lives. Reading never changes the file.
 ///
-/// It reads `.xlsx` and `.xlsm`, and also Excel 97–2003 `.xls`, "XML Spreadsheet 2003" files and CSV or
-/// tab-separated text, through the same methods; see [Old and odd files](crate::guide::old_and_odd_files)
-/// and [CSV and TSV](crate::guide::csv).
+/// It reads `.xlsx` and `.xlsm`, and also Excel binary `.xlsb`, Excel 97–2003 `.xls`, "XML Spreadsheet
+/// 2003" files and CSV or tab-separated text, through the same methods; see
+/// [Old and odd files](crate::guide::old_and_odd_files) and [CSV and TSV](crate::guide::csv).
 ///
 /// This is the reader. The type for writing is [`write::Workbook`](crate::write::Workbook), and the
 /// one for changing a file in place is [`Editor`](crate::Editor).
@@ -270,11 +270,14 @@ pub struct Workbook {
     pub(crate) styles: Styles,
     /// An `.xls` workbook's rows, read whole when it was opened; `None` for `.xlsx`.
     pub(crate) xls: Option<crate::xls::XlsSheets>,
+    /// The sheet and name lists an `.xlsb` formula points into; `None` for other formats.
+    pub(crate) xlsb: Option<crate::xlsb::Ctx>,
     format: crate::FileFormat,
 }
 
 impl Workbook {
-    /// Opens a workbook file: an `.xlsx`, `.xlsm`, Excel 97–2003 `.xls`, XML Spreadsheet 2003 or CSV file.
+    /// Opens a workbook file: an `.xlsx`, `.xlsm`, `.xlsb`, Excel 97–2003 `.xls`, XML Spreadsheet 2003 or
+    /// CSV file.
     /// The kind is worked out from the contents, not the file name. The whole file is read into memory.
     ///
     /// # Errors
@@ -313,10 +316,11 @@ impl Workbook {
     /// Reads a workbook already in memory.
     ///
     /// It looks at the bytes to decide what the file is: a zip package (`.xlsx`, `.xlsm`), an OLE
-    /// compound file (`.xls`), XML Spreadsheet 2003, or text. Text with the same number of fields on every
-    /// line (two or more lines, split by a comma, semicolon, tab or `|`) is read as CSV; see
-    /// [`from_csv`](Workbook::from_csv) for control over it. Only the package index, shared strings
-    /// and styles are read here; a sheet is read when you ask for it.
+    /// compound file (`.xls`), XML Spreadsheet 2003, or text. A zip package is an `.xlsx`, `.xlsm` or an
+    /// Excel binary workbook (`.xlsb`). Text with the same number of fields on every line (two or more
+    /// lines, split by a comma, semicolon, tab or `|`) is read as CSV; see [`from_csv`](Workbook::from_csv)
+    /// for control over it. Only the package index, shared strings and styles are read here; a sheet is
+    /// read when you ask for it (an `.xls` or CSV is read whole).
     ///
     /// # Errors
     ///
@@ -326,13 +330,11 @@ impl Workbook {
     /// - [`Error::Zip`], [`Error::MissingPart`] or [`Error::Xml`] for a file that is not a workbook or is
     ///   damaged.
     ///
-    /// An `.xlsb` file is not read, but is not an error either: it opens as a workbook with no
-    /// sheets. See [Old and odd files](crate::guide::old_and_odd_files).
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
         Self::from_bytes_inner(bytes, None)
     }
 
-    /// Opens a password-protected `.xlsx`, `.xlsm` or `.xls` file. A workbook with no password opens
+    /// Opens a password-protected `.xlsx`, `.xlsm`, `.xlsb` or `.xls` file. A workbook with no password opens
     /// as it would with [`Workbook::open`]. The password is wrong: [`Error::WrongPassword`].
     ///
     /// Reading only: nothing is written back, and the file stays encrypted on disk.
@@ -359,6 +361,7 @@ impl Workbook {
                         strings: book.strings,
                         styles: book.styles,
                         xls: Some(book.data),
+                        xlsb: None,
                         format: crate::FileFormat::Xls,
                     });
                 }
@@ -379,6 +382,7 @@ impl Workbook {
                     strings: book.strings,
                     styles: book.styles,
                     xls: Some(book.data),
+                    xlsb: None,
                     format: crate::FileFormat::Xml2003,
                 });
             }
@@ -395,6 +399,20 @@ impl Workbook {
             }
         }
         let archive = Archive::new(bytes)?;
+        if let Some(part) = crate::xlsb::workbook_part(&archive) {
+            let book = crate::xlsb::open(&archive, &part)?;
+            return Ok(Workbook {
+                archive,
+                sheets: book.sheets,
+                names: book.names,
+                date1904: book.date1904,
+                strings: book.strings,
+                styles: book.styles,
+                xls: None,
+                xlsb: Some(book.ctx),
+                format: crate::FileFormat::Xlsb,
+            });
+        }
         let wb = read_workbook(&archive)?;
         let strings = match wb.rels.iter().find(|r| r.is("sharedStrings")) {
             Some(rel) if archive.contains(&rel.target) => SharedStrings::parse(&archive.read_xml(&rel.target)?)?,
@@ -412,6 +430,7 @@ impl Workbook {
             strings,
             styles,
             xls: None,
+            xlsb: None,
             format: crate::FileFormat::Xlsx,
         })
     }
@@ -426,6 +445,7 @@ impl Workbook {
             strings: book.strings,
             styles: book.styles,
             xls: Some(book.data),
+            xlsb: None,
             format: crate::FileFormat::Csv,
         }
     }
@@ -494,7 +514,8 @@ impl Workbook {
     }
 
     /// Names defined in the workbook (Formulas › Name Manager), local ones included. Always empty for
-    /// `.xls` and XML Spreadsheet 2003 files.
+    /// `.xls` and XML Spreadsheet 2003 files. For an `.xlsb`, names whose formula is too unusual to spell out
+    /// have an empty `formula`.
     pub fn defined_names(&self) -> &[DefinedName] {
         &self.names
     }
@@ -584,6 +605,9 @@ impl Workbook {
             let sheet = part.strip_prefix("xls:").and_then(|i| i.parse().ok()).ok_or_else(|| Error::NoSuchSheet(part.to_string()))?;
             return Ok(Rows::xls(self, part.to_string(), sheet));
         }
+        if self.xlsb.is_some() {
+            return Ok(Rows::xlsb(self, part.to_string(), self.archive.stream(part)?));
+        }
         Ok(Rows::new(self, part.to_string(), self.archive.stream(part)?))
     }
 
@@ -630,7 +654,9 @@ impl Workbook {
     /// cell.
     ///
     /// This reads on one thread. `.xls` and XML Spreadsheet 2003 files have no formula text, so every
-    /// `formula` is `None`. The errors are those of [`range`](Workbook::range).
+    /// `formula` is `None`. An `.xlsb` has it, spelled out from the binary form; a formula using something
+    /// the reader cannot spell (an array constant, a table reference, a reference into another workbook)
+    /// has `None` while its value is still read. The errors are those of [`range`](Workbook::range).
     ///
     /// ```
     /// # let bytes = {
@@ -718,19 +744,22 @@ impl Workbook {
             let i: usize = part.strip_prefix("xls:").and_then(|i| i.parse().ok()).ok_or_else(|| Error::NoSuchSheet(part.clone()))?;
             return Ok(xls.merges.get(i).cloned().unwrap_or_default());
         }
+        if self.xlsb.is_some() {
+            return crate::xlsb::sheet::merged_cells(self.archive.stream(&part)?);
+        }
         merged_cells_of(&part, self.archive.stream(&part)?)
     }
 
-    /// Every table in the workbook, sheet by sheet. Always empty for `.xls` and XML Spreadsheet 2003
-    /// files.
+    /// Every table in the workbook, sheet by sheet. Always empty for `.xls`, `.xlsb` and XML
+    /// Spreadsheet 2003 files.
     ///
     /// # Errors
     ///
     /// [`Error::Xml`] or [`Error::MissingPart`] if a table's definition is damaged.
     pub fn tables(&self) -> Result<Vec<Table>> {
         let mut out = Vec::new();
-        if self.xls.is_some() {
-            // Tables in an .xls are not read.
+        if self.xls.is_some() || self.xlsb.is_some() {
+            // Tables in an .xls or .xlsb are not read.
             return Ok(out);
         }
         for sheet in &self.sheets {

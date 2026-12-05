@@ -102,6 +102,10 @@ while let Some(row) = rows.next_row()? {
   `Row::deserialize` does the same while streaming a sheet too big for memory.
 - **Cell errors are a type**, `CellError`, so you match `CellError::NotAvailable` instead of
   comparing `"#N/A"` strings. The `chrono` feature turns dates into chrono types.
+- **Read `.xlsb` files** (Excel binary workbooks) through the same `open`, `rows` and `range`: values,
+  dates, number formats, merged cells, defined names, sheet kinds and formulas as text. `rows` streams a
+  sheet straight from the file, so a big `.xlsb` does not have to fit in memory. Checked cell by cell
+  against the `.xlsx` Excel saved it from.
 - **Read old `.xls` files** (Excel 97 to 2003) through the same `open`, `rows` and `range`. You get
   values, dates, merged cells and sheet names. Checked against calamine on 271 real workbooks
   (937,569 cells), and every value matched.
@@ -114,7 +118,7 @@ while let Some(row) = rows.next_row()? {
   format, with Excel's byte order mark, quoting and a CSV-injection guard when you ask. See the guide's
   CSV chapter.
 - **Open password-protected workbooks** (the `encryption` feature, on by default):
-  `Workbook::open_with_password(path, "secret")` reads `.xlsx`, `.xlsm` and `.xls` files locked by
+  `Workbook::open_with_password(path, "secret")` reads `.xlsx`, `.xlsm`, `.xlsb` and `.xls` files locked by
   Excel 2007 and later, and Excel 97 to 2003 (RC4). A file Excel opens without asking (its built-in
   `VelvetSweatshop` password) opens with plain `open`. `excel::decrypt` gives you the unlocked file.
   `Editor::open_with_password` edits one; plain `save` writes it **without** the password.
@@ -154,7 +158,7 @@ while let Some(row) = rows.next_row()? {
 
 ## What it doesn't do (yet)
 
-- `.xlsb` files and Excel 95 `.xls` files
+- Excel 95 `.xls` files, and editing `.xlsb`
 - Writing a password-protected `.xls`, and the oldest `.xls` lock (XOR obfuscation)
 - Totals rows when adding to a table
 - More than one sheet in a CSV (a CSV is one sheet; pick which with `sheet_to_csv_bytes`)

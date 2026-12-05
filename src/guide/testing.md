@@ -15,6 +15,9 @@ guarantee: if a file breaks the crate, that is a bug to report.
   XML Spreadsheet 2003 tests (`xls.rs`, `xml2003.rs`) build files record by record or tag by tag, so
   every kind of cell, text cut across records, dates and chart sheets are covered without needing
   real files.
+  The `.xlsb` tests (`tests/xlsb.rs`) use workbooks Excel saved as `.xlsb` from a made-up `.xlsx` (kept
+  beside them, made by `examples/gen_xlsb_source.rs`), and compare every cell, number format, merged area and
+  formula with the `.xlsx`; record-level tests beside the code build binary sheets by hand.
 - **Tests from other projects' bug reports.** Other spreadsheet libraries have long issue lists, and the
   bugs there are a fair guide to what goes wrong in this kind of code. Each bug that this crate could
   share was written up as a small test on a made-up file:
@@ -107,8 +110,7 @@ real workbooks (937,569 cells), with every value matching.
   still break the crate.
 - The crate does not run Excel in its tests. "Opens without a repair in Excel" is checked by hand with the
   examples above, not on every commit.
-- Only the formats in [Old and odd files](crate::guide::old_and_odd_files) are read. Others give an error or,
-  for `.xlsb`, an empty workbook.
+- Only the formats in [Old and odd files](crate::guide::old_and_odd_files) are read. Others give an error.
 
 If you find a file that makes the crate panic, hang, use huge amounts of memory, or produces a file Excel
 repairs, please open an issue. A small made-up file that shows the problem is the best report.

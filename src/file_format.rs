@@ -26,6 +26,8 @@ pub enum FileFormat {
     /// Comma-separated (or tab, semicolon or pipe-separated) text: `.csv`, `.tsv`, `.txt`. A workbook
     /// read from one has a single sheet. See [CSV and TSV](crate::guide::csv).
     Csv,
+    /// Excel binary workbook: `.xlsb`, a zip package of binary records.
+    Xlsb,
 }
 
 impl FileFormat {
@@ -35,6 +37,7 @@ impl FileFormat {
             FileFormat::Xlsx => "xlsx",
             FileFormat::Xls | FileFormat::Xml2003 => "xls",
             FileFormat::Csv => "csv",
+            FileFormat::Xlsb => "xlsb",
         }
     }
 }
