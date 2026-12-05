@@ -129,10 +129,21 @@ fn decrypt_errors() {
 }
 
 #[test]
-fn editing_an_encrypted_workbook_saves_it_plain() {
+fn editing_an_encrypted_workbook_keeps_its_password() {
     let mut editor = Editor::from_bytes_with_password(file("agile.xlsx"), PASSWORD).unwrap();
+    assert!(editor.has_password());
     editor.set_cell("Sales", 1, 1, 77.25).unwrap();
     editor.set_cell("Sales", 5, 0, "Added").unwrap();
+
+    // Plain to_bytes locks it again with the same password.
+    let locked = editor.to_bytes().unwrap();
+    assert!(matches!(Workbook::from_bytes(locked.clone()).err(), Some(Error::Encrypted)));
+    let wb = Workbook::from_bytes_with_password(locked, PASSWORD).unwrap();
+    assert_eq!(wb.range("Sales").unwrap().at(1, 1).to_text(), "77.25");
+
+    // After remove_password it is saved plain.
+    editor.remove_password();
+    assert!(!editor.has_password());
     let bytes = editor.to_bytes().unwrap();
     assert!(bytes.starts_with(b"PK"), "saved unencrypted");
 

@@ -122,12 +122,17 @@ nothing.
 
 [`Editor::open_with_password`](crate::Editor::open_with_password) and
 [`Editor::from_bytes_with_password`](crate::Editor::from_bytes_with_password) edit an encrypted
-`.xlsx` like any other. **Plain `save` and `to_bytes` write the result without a password**, and the
-original stays locked on disk. To keep it protected, save with
-[`Editor::save_with_password`](crate::Editor::save_with_password) or
-[`Editor::to_bytes_with_password`](crate::Editor::to_bytes_with_password), giving the same password
-or a new one. The editor does not remember the password it was opened with, so it never re-locks a
-file by surprise. (An `.xls` can't be edited, encrypted or not.)
+`.xlsx` like any other. **Plain `save` and `to_bytes` lock the result again with the same
+password**, so editing never unlocks a file by accident.
+
+- To give it a new password, save with [`Editor::save_with_password`](crate::Editor::save_with_password)
+  or [`Editor::to_bytes_with_password`](crate::Editor::to_bytes_with_password).
+- To save it without a password, call [`Editor::remove_password`](crate::Editor::remove_password)
+  first.
+- [`Editor::has_password`](crate::Editor::has_password) tells you which you will get.
+
+A file locked with Excel's built-in default password (one that opens without asking) is saved without
+a password, as Excel itself does. (An `.xls` can't be edited, encrypted or not.)
 
 ## What's supported
 

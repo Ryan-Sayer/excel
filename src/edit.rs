@@ -195,6 +195,9 @@ pub struct Editor {
     wb: WorkbookPart,
     appends: Vec<(String, TableAppend)>,
     cells: Vec<(String, u32, u16, NewValue)>,
+    /// The password a protected workbook was opened with: `save` and `to_bytes` lock it again with it.
+    #[cfg(feature = "encryption")]
+    password: Option<zeroize::Zeroizing<String>>,
 }
 
 impl Editor {
@@ -229,16 +232,23 @@ impl Editor {
     /// Opens a password-protected `.xlsx` or `.xlsm` for editing. A workbook with no password opens as
     /// it would with [`Editor::open`].
     ///
-    /// **[`Editor::save`] and [`Editor::to_bytes`] write the edited workbook without a password**, and
-    /// the original stays locked on disk. To keep it protected, save with
-    /// [`Editor::save_with_password`] or [`Editor::to_bytes_with_password`].
+    /// **[`Editor::save`] and [`Editor::to_bytes`] lock the edited workbook again with the same
+    /// password**, so editing never unlocks a file by accident. To change the password, save with
+    /// [`Editor::save_with_password`]; to save it without one, call [`Editor::remove_password`] first.
+    ///
+    /// ```no_run
+    /// let mut editor = excel::Editor::open_with_password("ledger.xlsx", "a password")?;
+    /// editor.set_cell("Ledger", 0, 0, "Updated")?;
+    /// editor.save("ledger.xlsx")?; // still needs "a password" to open
+    /// # Ok::<(), excel::Error>(())
+    /// ```
     #[cfg(feature = "encryption")]
     pub fn open_with_password(path: impl AsRef<Path>, password: &str) -> Result<Self> {
         Self::from_bytes_with_password(std::fs::read(path)?, password)
     }
 
-    /// Edits a password-protected workbook held in memory. Saved with plain `save` it has no password; see
-    /// [`Editor::open_with_password`].
+    /// Edits a password-protected workbook held in memory. Plain `save` and `to_bytes` lock it again with
+    /// the same password; see [`Editor::open_with_password`].
     #[cfg(feature = "encryption")]
     pub fn from_bytes_with_password(bytes: Vec<u8>, password: &str) -> Result<Self> {
         Self::from_bytes_inner(bytes, Some(password))
@@ -248,8 +258,18 @@ impl Editor {
         #[cfg(not(feature = "encryption"))]
         let _ = password;
         #[cfg(feature = "encryption")]
+        let mut kept = None;
+        #[cfg(feature = "encryption")]
         let bytes = match crate::xls::cfb::Compound::open(&bytes) {
-            Ok(cf) if crate::crypto::is_encrypted_package(&cf) => crate::crypto::open_package(&cf, password)?,
+            Ok(cf) if crate::crypto::is_encrypted_package(&cf) => {
+                let plain = crate::crypto::open_package(&cf, password)?;
+                // Remember a real password to lock the file again on save. Excel's built-in default
+                // password (no password typed) is not one: such a file is saved plain, as Excel does.
+                kept = password
+                    .filter(|p| !p.is_empty() && crate::crypto::check_password(p).is_ok())
+                    .map(|p| zeroize::Zeroizing::new(p.to_string()));
+                plain
+            }
             _ => bytes,
         };
         if crate::xls::is_compound(&bytes) && !crate::xls::is_encrypted_package(&bytes) {
@@ -257,7 +277,14 @@ impl Editor {
         }
         let archive = Archive::new(bytes)?;
         let wb = read_workbook(&archive)?;
-        Ok(Editor { archive, wb, appends: Vec::new(), cells: Vec::new() })
+        Ok(Editor {
+            archive,
+            wb,
+            appends: Vec::new(),
+            cells: Vec::new(),
+            #[cfg(feature = "encryption")]
+            password: kept,
+        })
     }
 
     /// The tables in the workbook, as they are before any edit (a table you have appended to still
@@ -399,8 +426,8 @@ impl Editor {
     /// Writes the edited workbook to a file, encrypted so that Excel asks for `password` to open it.
     /// See [`to_bytes_with_password`](Editor::to_bytes_with_password).
     ///
-    /// This also puts a password back on a workbook opened with [`Editor::open_with_password`], which
-    /// plain [`save`](Editor::save) writes without one.
+    /// Use it to lock a workbook that had no password, or to give a protected one a new password. The
+    /// editor keeps no record of it: a later plain `save` uses the password the file was opened with.
     ///
     /// # Errors
     ///
@@ -429,11 +456,34 @@ impl Editor {
     #[cfg(feature = "encryption")]
     pub fn to_bytes_with_password(&self, password: &str) -> Result<Vec<u8>> {
         crate::crypto::check_password(password)?;
-        crate::crypto::encrypt(&self.to_bytes()?, password)
+        crate::crypto::encrypt(&self.plain_bytes()?, password)
+    }
+
+    /// True when the workbook was opened with a password, so [`save`](Editor::save) and
+    /// [`to_bytes`](Editor::to_bytes) will lock it again.
+    #[cfg(feature = "encryption")]
+    pub fn has_password(&self) -> bool {
+        self.password.is_some()
+    }
+
+    /// Forgets the password the workbook was opened with, so [`save`](Editor::save) and
+    /// [`to_bytes`](Editor::to_bytes) write it unlocked.
+    ///
+    /// ```no_run
+    /// let mut editor = excel::Editor::open_with_password("ledger.xlsx", "a password")?;
+    /// editor.remove_password();
+    /// editor.save("ledger-unlocked.xlsx")?;
+    /// # Ok::<(), excel::Error>(())
+    /// ```
+    #[cfg(feature = "encryption")]
+    pub fn remove_password(&mut self) -> &mut Self {
+        self.password = None;
+        self
     }
 
     /// The edited workbook as bytes. Nothing is written anywhere; the editor is unchanged and may be
-    /// asked again.
+    /// asked again. A workbook opened with a password is locked again with it (see
+    /// [`remove_password`](Editor::remove_password)).
     ///
     /// This is where the edits are applied, so it is where most refusals show up, before anything is
     /// produced: see [`append`](Editor::append) and [`set_cell`](Editor::set_cell). Parts that were
@@ -445,6 +495,15 @@ impl Editor {
     /// the master of a shared formula, missing dynamic-array metadata, a package over 4 GB or with
     /// over 65,535 parts), and [`Error::Xml`] or [`Error::Zip`] for a damaged part.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        #[cfg(feature = "encryption")]
+        if let Some(password) = &self.password {
+            return crate::crypto::encrypt(&self.plain_bytes()?, password);
+        }
+        self.plain_bytes()
+    }
+
+    /// The edited package, never encrypted.
+    fn plain_bytes(&self) -> Result<Vec<u8>> {
         let mut replaced: HashMap<String, Vec<u8>> = HashMap::new();
         let mut sheet_xml: HashMap<String, Vec<u8>> = HashMap::new();
         let mut edits: HashMap<String, BTreeMap<u32, BTreeMap<u16, CellEdit>>> = HashMap::new();
