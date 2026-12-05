@@ -6,8 +6,8 @@ whole file is scrambled until the right password is given. The crate opens these
 
 ```toml
 [dependencies]
-excel = "0.2"                                                  # passwords supported
-# excel = { version = "0.2", default-features = false }      # leave the crypto crates out
+excel = "0.3"                                                  # passwords supported
+# excel = { version = "0.3", default-features = false }      # leave the crypto crates out
 ```
 
 ## Opening one

@@ -7,6 +7,8 @@ bumps the minor number).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-05
+
 ### Added
 
 - **`FileFormat`** says what kind of file a workbook is: `Workbook::format()` tells you what a file was
@@ -22,6 +24,19 @@ bumps the minor number).
   borders, alignment, merges, sizes, hidden rows, columns and sheets, names and freeze panes; what an
   `.ods` cannot hold (tables, charts, pictures, validation, conditional formatting, notes, links) is
   refused by name rather than dropped.
+- **`.xls` writing.** `save_as(path, FileFormat::Xls)` writes an Excel 97–2003 workbook: values, dates,
+  number formats, fonts, fills, borders, alignment, merges, sizes, hidden rows, columns and sheets,
+  frozen panes, zoom, tab colours, defined names, document properties, and formulas with their
+  results (about 250 functions, plus `IFERROR`, `SUMIFS`, `COUNTIFS`, `AVERAGEIF`, `AVERAGEIFS` and the
+  Analysis ToolPak ones). Functions `.xls` doesn't have (`XLOOKUP`, `FILTER`, `LET`...), dynamic arrays,
+  table references and the features the format can't hold are refused by name; so is anything past
+  65,536 rows or 256 columns. Checked in Excel.
+- **Formula text and defined names from `.xls`.** `range_with_formulas` and `Rows::with_formulas` now
+  give an `.xls` cell's formula as text, the same way as for an `.xlsx`, and `defined_names` lists its
+  names. The text is only built when formulas are asked for.
+- **Excel 5.0 and 95 `.xls` files** (BIFF5) are read: values, dates, number formats, names and formula
+  text, with text decoded by the file's code page (Windows-1252, 1250, 1251). Excel 2.x–4.0 files are
+  still refused.
 - **Saving with a password.** `write::Workbook::save_with_password` / `to_bytes_with_password`,
   `Editor::save_with_password` / `to_bytes_with_password`, and `excel::encrypt` for any `.xlsx` or
   `.xlsm`. Agile encryption (AES-256, SHA-512), as Excel 2010 and later write it, with the integrity
@@ -231,7 +246,8 @@ First release, published as `excel`.
   module; the `cell` module and `Area`; `is_open_in_excel`.
 - Dual licence, MIT or Apache-2.0.
 
-[Unreleased]: https://github.com/Ryan-Sayer/excel/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/Ryan-Sayer/excel/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Ryan-Sayer/excel/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/Ryan-Sayer/excel/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Ryan-Sayer/excel/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/Ryan-Sayer/excel/compare/v0.1.0...v0.1.1

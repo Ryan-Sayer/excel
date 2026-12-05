@@ -93,6 +93,19 @@ while let Some(row) = rows.next_row()? {
 
 ## What it does
 
+| Format | Read | Write | Edit in place |
+| --- | --- | --- | --- |
+| `.xlsx`, `.xlsm` | Yes | Yes | Yes |
+| `.xlsb` | Yes | No | No |
+| `.xls` (Excel 97–2003) | Yes, and Excel 5.0/95 | Yes | No |
+| XML Spreadsheet 2003 | Yes | No | No |
+| `.ods` (OpenDocument) | Yes, and flat `.fods` | Yes | No |
+| CSV, TSV | Yes | Yes | No |
+| Password-protected | `.xlsx`, `.xlsm`, `.xlsb`, `.xls` | `.xlsx`, `.xlsm` | Yes, keeping the password |
+
+The kind of file is worked out from its contents, never its name, and every format is read through the
+same `open`, `rows` and `range`.
+
 - **Read** `.xlsx` and `.xlsm`: values, dates, formulas (shared formulas spelled out per cell), tables,
   named ranges, merged cells and sheet kinds. `Workbook::rows` streams a sheet without loading it all
   into memory, `Workbook::range` loads a whole sheet into a grid using every core, and
@@ -113,6 +126,10 @@ while let Some(row) = rows.next_row()? {
 - **Read "XML Spreadsheet 2003" files**, the plain-XML format many bank, payroll and accounting
   exports still save with an `.xls` name (calamine can't open these). Same `open`, `rows` and
   `range`: values, dates, number formats, merged cells and hidden sheets.
+- **Read and write OpenDocument `.ods`** (LibreOffice, Google Sheets exports). Reading gives values,
+  dates, formulas as Excel shows them, number formats, merged cells, hidden sheets and named ranges.
+  `save_as(path, FileFormat::Ods)` writes values, formulas, formats, merges, sizes, names and frozen
+  panes; what an `.ods` can't hold is refused with an error that names it.
 - **Read and write CSV and TSV.** Text with a clear delimiter opens like any workbook (a CSV saved with
   an Excel name too), or `Workbook::from_csv` gives you the delimiter, encoding (UTF-8, UTF-16,
   Windows-1252), decimal comma and type inference. `Range::to_csv` writes any range, from any input
@@ -122,7 +139,8 @@ while let Some(row) = rows.next_row()? {
   `Workbook::open_with_password(path, "secret")` reads `.xlsx`, `.xlsm`, `.xlsb` and `.xls` files locked by
   Excel 2007 and later, and Excel 97 to 2003 (RC4). A file Excel opens without asking (its built-in
   `VelvetSweatshop` password) opens with plain `open`. `excel::decrypt` gives you the unlocked file.
-  `Editor::open_with_password` edits one; plain `save` writes it **without** the password.
+  `Editor::open_with_password` edits one, and plain `save` locks it again with the same password
+  (`remove_password` first to save it unlocked).
   Leave the feature off (`default-features = false`) to drop the crypto crates.
 - **Save with a password**: `Workbook::save_with_password(path, "secret")` (and `to_bytes_with_password`,
   `Editor::save_with_password`, `excel::encrypt`) writes an `.xlsx` or `.xlsm` that Excel 2010 and later
