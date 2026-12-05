@@ -342,6 +342,11 @@ fn future(name: &str) -> Option<(bool, bool)> {
     FUTURE.binary_search_by(|(n, _, _)| (*n).cmp(name)).ok().map(|i| (FUTURE[i].1, FUTURE[i].2))
 }
 
+/// True for a function a file stores with the `_xlfn.` prefix (one newer than Excel 2007).
+pub(crate) fn is_future_function(name: &str) -> bool {
+    future(&name.to_ascii_uppercase()).is_some()
+}
+
 /// Functions that take a function as an argument; a bare function name there is stored `_xleta.`.
 const TAKES_FUNCTION: &[&str] = &["BYCOL", "BYROW", "GROUPBY", "MAKEARRAY", "MAP", "PIVOTBY", "REDUCE", "SCAN"];
 

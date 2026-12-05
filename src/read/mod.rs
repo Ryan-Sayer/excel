@@ -350,7 +350,7 @@ impl Workbook {
                     return Ok(Workbook {
                         archive: Archive::empty(),
                         sheets: book.sheets,
-                        names: Vec::new(),
+                        names: book.names,
                         date1904: book.date1904,
                         strings: book.strings,
                         styles: book.styles,
@@ -416,8 +416,11 @@ impl Workbook {
         self.sheets.iter().map(|s| s.name.as_str()).collect()
     }
 
-    /// Names defined in the workbook (Formulas › Name Manager), local ones included. Always empty for
-    /// `.xls` and XML Spreadsheet 2003 files.
+    /// Names defined in the workbook (Formulas › Name Manager), local ones included. Excel's own names
+    /// come with the `_xlnm.` prefix an `.xlsx` gives them (`_xlnm.Print_Area`). An `.xls` file
+    /// (BIFF8) lists its names too, with each definition as formula text; a name whose definition
+    /// cannot be turned into text has an empty `formula`. Always empty for XML Spreadsheet 2003 files
+    /// and for Excel 5.0/95 `.xls` files, whose names are not read.
     pub fn defined_names(&self) -> &[DefinedName] {
         &self.names
     }
@@ -490,9 +493,10 @@ impl Workbook {
         self.rows_of_part(&info.part)
     }
 
-    /// True for an Excel 97–2003 workbook (`.xls`), and also for an XML Spreadsheet 2003 file, because
-    /// both are read whole when opened and share a reader. Such a workbook has no formula text, tables
-    /// or defined names, and cannot be edited.
+    /// True for an Excel `.xls` workbook (5.0 to 2003), and also for an XML Spreadsheet 2003 file,
+    /// because both are read whole when opened and share a reader. Such a workbook has no tables and
+    /// cannot be edited. An `.xls` has formula text and defined names; an XML Spreadsheet 2003 file has
+    /// neither.
     pub fn is_xls(&self) -> bool {
         self.xls.is_some()
     }
@@ -552,8 +556,11 @@ impl Workbook {
     /// [`formula::to_display`](crate::formula::to_display). Shared formulas are spelled out for every
     /// cell.
     ///
-    /// This reads on one thread. `.xls` and XML Spreadsheet 2003 files have no formula text, so every
-    /// `formula` is `None`. The errors are those of [`range`](Workbook::range).
+    /// This reads on one thread. An Excel 97–2003 `.xls` gives its formulas as text in the same form
+    /// (`SUM(A1:B2)`, newer functions with `_xlfn.`); a formula that cannot be turned into text with
+    /// certainty has `formula` `None`, as do all the cells of an Excel 5.0/95 `.xls` or an XML
+    /// Spreadsheet 2003 file. An array formula is given on its first cell only. The errors are those of
+    /// [`range`](Workbook::range).
     ///
     /// ```
     /// # let bytes = {

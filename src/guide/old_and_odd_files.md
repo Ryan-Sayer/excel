@@ -11,12 +11,12 @@ pick the reader to match:
 | The file starts with | It is | Result |
 | --- | --- | --- |
 | `PK` (a zip file) | `.xlsx` or `.xlsm` | Read as a package. |
-| An OLE compound file header | `.xls` (BIFF8), or a password-protected `.xlsx` | Read as `.xls`; a password-protected one needs its password (see [Password-protected workbooks](crate::guide::passwords)). |
+| An OLE compound file header | `.xls` (Excel 5.0 to 2003), or a password-protected `.xlsx` | Read as `.xls`; a password-protected one needs its password (see [Password-protected workbooks](crate::guide::passwords)). |
 | `<?xml` or `<Workbook` with Excel's spreadsheet namespace | XML Spreadsheet 2003 | Read. |
 | Readable text and nothing else | CSV, tab-separated, HTML... | [`Error::Unsupported`](crate::Error::Unsupported), saying so. |
 | Anything else | Not a workbook | [`Error::Zip`](crate::Error::Zip). |
 
-## Excel 97–2003 `.xls` (BIFF8)
+## Excel `.xls` (BIFF5 and BIFF8)
 
 An `.xls` file opens through the same [`Workbook`](crate::Workbook), and you read it with the same
 [`rows`](crate::Workbook::rows), [`range`](crate::Workbook::range) and
@@ -46,16 +46,29 @@ What you get from an `.xls`:
 - **Sheet names, visibility and kind**: worksheets, chart sheets, Excel 4 macro sheets and VBA
   modules are listed; only worksheets have cells.
 
+- **Formula text**: [`range_with_formulas`](crate::Workbook::range_with_formulas) and
+  [`Rows::with_formulas`](crate::Rows::with_formulas) give each formula as an `.xlsx` would store it
+  (`SUM(Data!A1:B2)`, no `=`, functions newer than Excel 2007 as `_xlfn.XLOOKUP`). Shared formulas are
+  spelled out for each cell, an array formula is given on its first cell, and a reference to another
+  workbook is `[1]Sheet1!A1`. The text is worked out only when you ask for formulas, so reading values
+  costs nothing extra. A formula that cannot be turned into text with certainty gives `None`, never a
+  guess: data tables, a formula split across CONTINUE records, and tokens or functions this reader does
+  not know. Spaces typed between tokens are not kept (an `.xlsx` keeps them).
+- **Defined names**: [`defined_names`](crate::Workbook::defined_names) lists global and sheet-local names,
+  with Excel's own as `_xlnm.Print_Area` and so on. The hidden `_xlfn.` names Excel adds to record which
+  newer functions a file calls are left out.
+- **Excel 5.0 and 95 files** (BIFF5, in a stream called `Book`): values, dates, text, merged cells, sheet
+  names and defined names. Text is decoded with the file's code page: Windows-1252, 1250 and 1251 are
+  exact, and any other is read as 1252 (plain ASCII is always right). Formula text works for the same
+  references and functions, but not for references to other workbooks or to a name that is local to
+  another sheet (those give `None`).
+
 What you do not get:
 
-- **Formula text.** [`range_with_formulas`](crate::Workbook::range_with_formulas) gives the values but
-  `formula` is always `None`.
-- **Tables and defined names.** [`tables`](crate::Workbook::tables) and
-  [`defined_names`](crate::Workbook::defined_names) are empty.
+- **Tables.** [`tables`](crate::Workbook::tables) is empty.
 - **Editing.** [`Editor`](crate::Editor) refuses an `.xls` with `Error::Unsupported`. Save it as `.xlsx` in
   Excel first.
-- **Excel 5.0 and 95 files** (BIFF5): these give `Error::Unsupported` saying so. Only Excel 97–2003
-  (BIFF8) is read.
+- **Anything older than Excel 5.0** (BIFF2 to BIFF4): `Error::Unsupported`, saying so.
 - **Password-protected `.xls` files** open with their password (RC4 and RC4 CryptoAPI); see
   [Password-protected workbooks](crate::guide::passwords).
 
@@ -123,7 +136,7 @@ gives an [`Error::Zip`](crate::Error::Zip) instead.
 | Format | What happens |
 | --- | --- |
 | `.xlsb` (Excel binary workbook) | Not read. The file is a zip package, so it opens, but its sheets are binary and are not understood: **you get a workbook with no sheets**, not an error. Check `sheet_names()` is not empty, or save the file as `.xlsx`. |
-| Excel 5.0 and 95 `.xls` (BIFF5) | [`Error::Unsupported`](crate::Error::Unsupported): save it as `.xlsx`. |
+| Excel 2.x to 4.0 `.xls` (BIFF2 to BIFF4) | [`Error::Unsupported`](crate::Error::Unsupported): save it as `.xlsx`. |
 | `.ods` (OpenDocument) | [`Error::MissingPart`](crate::Error::MissingPart) for `xl/workbook.xml`: it is a zip package, but not an Office Open XML one. |
 | `.csv`, `.tsv`, `.html` | [`Error::Unsupported`](crate::Error::Unsupported), as above. |
 | Writing password-protected workbooks, XOR-obfuscated `.xls` | Not supported; see [Password-protected workbooks](crate::guide::passwords). |

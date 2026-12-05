@@ -395,7 +395,7 @@ to that cell, so you never see the sharing. (The crate's [`formula::shift`](crat
 does the moving, as Excel does when you copy a formula.)
 
 Array and dynamic-array formulas come back as the formula text of their top-left cell.
-`.xls` files give values but not formulas; see [Old and odd files](crate::guide::old_and_odd_files).
+`.xls` files give formula text too (Excel 97–2003 and 5.0/95), where it can be worked out with certainty; XML Spreadsheet 2003 files do not. See [Old and odd files](crate::guide::old_and_odd_files).
 
 ## Tables
 
@@ -479,7 +479,7 @@ assert!(!local.hidden);
 Excel lists names in alphabetical order, as the writer does, so look a name up rather than rely on
 its position. A sheet with a filter on a plain range also has a hidden `_xlnm._FilterDatabase` name.
 
-Names in `.xls` and XML Spreadsheet 2003 files are not read.
+Names in `.xls` files are read; XML Spreadsheet 2003 files have none, and Excel 5.0/95 files give names with definitions where they use plain references.
 
 ## Merged cells
 

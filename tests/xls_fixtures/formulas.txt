@@ -1,0 +1,129 @@
+# Made-up formulas for the .xls reader test, one per line, put in column A of the "Calc" sheet by
+# make_fixtures.ps1 (which then adds the function calls from functions.txt).
+# Operators and precedence
+=1+2*3
+=(1+2)*3
+=2^3^2
+=-Data!A1^2
+=-(Data!A1+Data!A2)
+=+Data!A1
+=Data!A1&"x"&Data!B1
+=Data!A1<>Data!B1
+=Data!A1>=Data!B1
+=Data!A1<=Data!B1
+=Data!A1<Data!B1
+=Data!A1>Data!B1
+=Data!A1=Data!B1
+=50%
+=Data!A1*50%
+=0.1+0.25
+=1.5E-07*Data!A1
+=1E+20*2
+=123456789*Data!A1
+=100/3
+=((1+2)*(3+4))/(5-6)
+=SUM(Data!A1,Data!B1)*2-1
+=Data!A1/Data!B1*Data!A2
+# Text, booleans, errors, missing arguments
+="plain"
+="with ""quotes"" inside"
+=""
+=TRUE
+=FALSE
+=#N/A
+=#DIV/0!
+=#REF!
+=#NAME?
+=#VALUE!
+=#NUM!
+=#NULL!
+=IF(Data!A1,,2)
+=IF(Data!A1>1,"big","small")
+=IF(Data!A1>1,IF(Data!A2>1,"a","b"),"c")
+=IF(Data!A1,1)
+=CHOOSE(2,"a","b","c")
+=CHOOSE(Data!A1,10,20,30,40)
+=AND(Data!A1>0,Data!A2>0,OR(Data!B1>0,NOT(Data!B2>0)))
+# References
+=Data!A1
+=Data!$A$1
+=Data!A$1
+=Data!$A1
+=Data!A1:B2
+=SUM(Data!$A$1:$B$2)
+=SUM(Data!A:A)
+=SUM(Data!$A:$B)
+=SUM(Data!1:1)
+=SUM(Data!$2:$3)
+=SUM(Data!A1:A3,Data!B1:B3)
+=SUM((Data!A1:A3,Data!B1:B3))
+=SUM(Data!A1:B3 Data!B1:C3)
+=SUM(Data!A1:A3 Data!A2:A5)
+=COUNT(Data!A1:A5)+COUNT(Data!B1:B5)
+=A1
+=$A$2
+=SUM(A1:A3)
+=SUM(B:B)
+=SUM(A1:B2)
+# Other sheets
+='My Sheet'!A1
+='My Sheet'!$B$2+Data!A1
+='O''Brien'!B2
+='2024'!A1
+='Sheet.v2'!A1
+='A1'!B1
+=SUM('My Sheet'!A1:B2)
+=SUM(Data:'My Sheet'!A1)
+=SUM(Data:'My Sheet'!A1:B2)
+=SUM(Data!A1:A3,'My Sheet'!A1:A3,'O''Brien'!A1:A3)
+='My Sheet'!A:A
+='My Sheet'!1:1
+=VLOOKUP(Data!A1,'My Sheet'!A1:C9,2,FALSE)
+=INDEX('My Sheet'!A1:C9,MATCH(Data!A1,'My Sheet'!A1:A9,0),2)
+# Names
+=TaxRate*Data!A1
+=Const1+1
+=Expr1*2
+=SUM(Rng)
+=Local1
+=Data!LocalOnData
+=Calc!Local1+1
+=SUM(Rng)/COUNT(Rng)
+=IF(Const1>10,TaxRate,0)
+# Array constants
+={1,2;3,4}
+=SUM({1,2,3})
+=INDEX({1,2;3,4},2,1)
+={"a","b";"c","d"}
+={TRUE,FALSE}
+={1,#N/A,"x"}
+=SUM({1,2,3}*{4,5,6})
+=MMULT({1,2;3,4},{1;1})
+=SUM({1.5,-2.25,3E+10})
+# Functions newer than Excel 2003, which an .xls keeps by name
+=IFERROR(Data!A1/Data!B1,0)
+=SUMIFS(Data!A1:A5,Data!B1:B5,">1")
+=COUNTIFS(Data!A1:A5,">1",Data!B1:B5,"<5")
+=AVERAGEIF(Data!A1:A5,">1")
+=AVERAGEIFS(Data!A1:A5,Data!B1:B5,">1")
+=CONCAT(Data!A1,Data!B1)
+=TEXTJOIN(",",TRUE,Data!A1:A3)
+=IFS(Data!A1>5,"a",Data!A1>1,"b",TRUE,"c")
+=SWITCH(Data!A1,1,"one",2,"two","other")
+=MAXIFS(Data!A1:A5,Data!B1:B5,">1")
+=MINIFS(Data!A1:A5,Data!B1:B5,">1")
+=STDEV.S(Data!A1:A5)
+=NORM.DIST(Data!A1,0,1,TRUE)
+=XLOOKUP(Data!A1,Data!A1:A5,Data!B1:B5)
+=DAYS(Data!A1,Data!A2)
+=IFNA(Data!A1,0)
+=ISOWEEKNUM(Data!A1)
+=RANK.EQ(Data!A1,Data!A1:A5)
+=PERCENTILE.INC(Data!A1:A5,0.5)
+=CEILING.MATH(Data!A1)
+=SUM(IFERROR(Data!A1:A3,0))
+=ROUND(IFERROR(Data!A1,0),2)
+# Spaces and other things Excel keeps
+=SUM( Data!A1 , Data!B1 )
+=Data!A1 + Data!B1
+=IF( Data!A1 > 1 , 1 , 2 )

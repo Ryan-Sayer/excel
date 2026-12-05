@@ -105,7 +105,7 @@ pub(crate) fn read(bytes: &[u8]) -> Result<XlsBook> {
     }
     let styles = Styles::from_formats(&custom, xf_formats);
     // Dates are read from their ISO text into 1900-system serials, whatever the workbook's setting.
-    Ok(XlsBook { sheets, data, strings: SharedStrings::default(), styles, date1904: false })
+    Ok(XlsBook { sheets, data, strings: SharedStrings::default(), styles, date1904: false, names: Vec::new() })
 }
 
 fn read_worksheet(r: &mut Reader<'_>, style_ids: &HashMap<String, u32>, text: &mut String) -> Result<(Vec<XlsRow>, Vec<Area>, Visibility)> {

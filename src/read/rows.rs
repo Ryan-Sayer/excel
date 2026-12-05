@@ -434,8 +434,8 @@ pub struct Rows<'wb> {
     part: String,
     /// The sheet XML; `None` for an `.xls` sheet, whose rows were read when the workbook was opened.
     source: Option<PartReader<'wb>>,
-    /// For an `.xls` sheet: which sheet, and the next of its rows.
-    xls: Option<(usize, usize)>,
+    /// For an `.xls` sheet: which sheet, the next of its rows, and the next of its formula cells.
+    xls: Option<(usize, usize, usize)>,
     buf: Vec<u8>,
     start: usize,
     eof: bool,
@@ -470,7 +470,7 @@ impl<'wb> Rows<'wb> {
             workbook,
             part,
             source: None,
-            xls: Some((sheet, 0)),
+            xls: Some((sheet, 0, 0)),
             buf: Vec::new(),
             start: 0,
             eof: true,
@@ -587,12 +587,37 @@ impl<'wb> Rows<'wb> {
     /// [`Error::Zip`](crate::Error::Zip) if the sheet's compressed data is damaged. After an error,
     /// stop reading.
     pub fn next_row(&mut self) -> Result<Option<Row<'_>>> {
-        if let Some((sheet, next)) = self.xls.as_mut() {
+        if let Some((sheet, next, next_formula)) = self.xls.as_mut() {
             let workbook = self.workbook;
             let Some(data) = workbook.xls.as_ref() else { return Ok(None) };
             let Some(row) = data.rows.get(*sheet).and_then(|rows| rows.get(*next)) else { return Ok(None) };
             *next += 1;
-            return Ok(Some(Row { index: row.index, cells: &row.cells, text: &data.text, formulas: "", workbook }));
+            if !self.parser.want_formulas {
+                return Ok(Some(Row { index: row.index, cells: &row.cells, text: &data.text, formulas: "", workbook }));
+            }
+            // Formulas are put into text only now, for the row being handed out.
+            self.parser.cells.clear();
+            self.parser.cells.extend_from_slice(&row.cells);
+            self.parser.formulas.clear();
+            let list = data.formulas.get(*sheet).map_or(&[][..], Vec::as_slice);
+            while list.get(*next_formula).is_some_and(|f| f.row < row.index) {
+                *next_formula += 1;
+            }
+            while let Some(f) = list.get(*next_formula).filter(|f| f.row == row.index) {
+                *next_formula += 1;
+                let Ok(i) = self.parser.cells.binary_search_by_key(&f.col, |c| c.col) else { continue };
+                let start = self.parser.formulas.len();
+                if data.formula_text(*sheet, f, &mut self.parser.formulas) {
+                    self.parser.cells[i].formula = Some((start as u32, (self.parser.formulas.len() - start) as u32));
+                }
+            }
+            return Ok(Some(Row {
+                index: row.index,
+                cells: &self.parser.cells,
+                text: &data.text,
+                formulas: &self.parser.formulas,
+                workbook,
+            }));
         }
         if !self.ensure_rows_phase()? {
             return Ok(None);
