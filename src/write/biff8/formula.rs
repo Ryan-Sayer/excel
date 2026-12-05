@@ -1025,9 +1025,10 @@ impl<'a> Parser<'a, '_> {
     }
 }
 
-/// A column number with the flags that say whether it and its row are relative.
+/// A column number with the flags that say whether it and its row are relative ([MS-XLS] ColRelU:
+/// bit 14 is "column relative", bit 15 "row relative").
 fn col_flags(col: u32, col_abs: bool, row_abs: bool) -> u16 {
-    col as u16 | if row_abs { 0 } else { 0x4000 } | if col_abs { 0 } else { 0x8000 }
+    col as u16 | if col_abs { 0 } else { 0x4000 } | if row_abs { 0 } else { 0x8000 }
 }
 
 /// The class of an argument the function asks for, given the class asked of the function.

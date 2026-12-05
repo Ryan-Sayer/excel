@@ -322,3 +322,42 @@ fn a_big_sheet_goes_through_the_larger_sectors() {
     assert_eq!(r.height(), 60_000);
     assert_eq!(r.at(59_999, 9), Value::Number(59_999.0 * 10.0 + 9.5));
 }
+
+#[test]
+fn written_formulas_read_back_as_the_same_text() {
+    // The writer compiles formula text to BIFF8 tokens; the reader turns the tokens back into text.
+    let formulas = [
+        "SUM(A1:A3)",
+        "$A$1*2+B$2/C3",
+        "IF(A1>5,\"big\",\"small\")",
+        "ROUND(AVERAGE(A1:A3),2)",
+        "VLOOKUP(A1,Other!$A$1:$B$10,2,FALSE)",
+        "'Sheet With Space'!A1+1",
+        "SUM(A:A)",
+        "COUNTIFS(A1:A3,\">1\",B1:B3,\"<5\")",
+        "IFERROR(1/0,0)",
+        "-A1%",
+        "A1&\" units\"",
+        "TotalUnits*2",
+        "SUM(Other:Other2!A1)",
+    ];
+    let mut book = Writer::new();
+    let data = book.add_sheet("Data").unwrap();
+    book.add_sheet("Other").unwrap();
+    book.add_sheet("Other2").unwrap();
+    book.add_sheet("Sheet With Space").unwrap();
+    book.define_name("TotalUnits", "=Data!$A$1:$A$3");
+    let s = book.sheet(data);
+    for row in 0..3 {
+        s.write(row, 0, f64::from(row + 1), None).unwrap().write(row, 1, f64::from(row + 2), None).unwrap();
+    }
+    for (i, f) in formulas.iter().enumerate() {
+        s.formula(10 + i as u32, 0, &format!("={f}"), None, 0.0).unwrap();
+    }
+    let wb = write(&mut book);
+    let range = wb.range_with_formulas("Data").unwrap();
+    for (i, f) in formulas.iter().enumerate() {
+        assert_eq!(range.formula(10 + i as u32, 0), Some(*f), "formula {i}");
+    }
+    assert!(wb.defined_names().iter().any(|n| n.name == "TotalUnits"));
+}
