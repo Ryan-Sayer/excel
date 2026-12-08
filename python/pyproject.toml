@@ -1,0 +1,34 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "excel-rs"
+description = "Read, write and password-protect Excel workbooks (.xlsx, .xlsm, .xlsb, .xls, .ods, CSV) from one package, built on the pure-Rust excel crate."
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+requires-python = ">=3.9"
+keywords = ["excel", "xlsx", "xls", "xlsb", "ods", "spreadsheet"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Office/Business :: Financial :: Spreadsheet",
+    "Typing :: Typed",
+]
+dynamic = ["version"]
+
+[project.optional-dependencies]
+pandas = ["pandas>=1.5"]
+polars = ["polars>=0.20"]
+test = ["pytest>=7"]
+
+[project.urls]
+Repository = "https://github.com/Ryan-Sayer/excel"
+Documentation = "https://github.com/Ryan-Sayer/excel/tree/main/python#readme"
+
+[tool.maturin]
+module-name = "excel_rs._native"
+python-source = "."
+features = []
