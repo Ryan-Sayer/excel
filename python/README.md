@@ -9,7 +9,7 @@ needs nothing else installed: no Excel, no Java, no C libraries.
 pip install excel-rs
 ```
 
-Wheels work on CPython 3.9 and later on Windows, macOS and Linux.
+Wheels work on CPython 3.10 and later on Windows, macOS and Linux.
 
 ## Reading
 

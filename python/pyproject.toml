@@ -7,7 +7,7 @@ name = "excel-rs"
 description = "Read, write and password-protect Excel workbooks (.xlsx, .xlsm, .xlsb, .xls, .ods, CSV) from one package, built on the pure-Rust excel crate."
 readme = "README.md"
 license = "MIT OR Apache-2.0"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 keywords = ["excel", "xlsx", "xls", "xlsb", "ods", "spreadsheet"]
 classifiers = [
     "Development Status :: 4 - Beta",
