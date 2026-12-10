@@ -59,7 +59,7 @@ pub use sheet::{CellValue, DataValidation, Rule, Table, TableColumn, Worksheet};
 
 use crate::error::{Error, Result};
 use crate::escape::{escape, escape_into};
-use crate::zip::{Item, NewPart, par_map, write_package};
+use crate::zip::{Chunk, Item, NewPart, deflate_piece, par_map, write_package};
 use sheet::{Prepared, render_head, render_rows, render_tail};
 
 /// A sheet in the workbook, by position, given by [`Workbook::add_sheet`]. Pass it to
@@ -121,7 +121,7 @@ const THEME: &str = include_str!("../../data/theme1.xml");
 const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
 /// Cells per chunk of sheet XML built on one core.
-const CELLS_PER_CHUNK: usize = 40_000;
+const CELLS_PER_CHUNK: usize = 10_000;
 
 impl Workbook {
     /// An empty workbook: no sheets, default format, compression level 6, shared formulas on.
@@ -598,7 +598,8 @@ impl Workbook {
             if !p.rels.is_empty() {
                 parts.push(NewPart::whole(format!("xl/worksheets/_rels/sheet{}.xml.rels", i + 1), rels_xml(&p.rels.inner_xml())));
             }
-            // Rows render on every core, a chunk of cells each, cut at row boundaries.
+            // Rows render on every core, a chunk of cells each, cut at row boundaries; each chunk is
+            // compressed as soon as it is rendered, so the sheet's XML is never all in memory at once.
             let mut bounds = vec![0usize];
             let mut at = CELLS_PER_CHUNK;
             while at < p.cells.len() {
@@ -613,6 +614,7 @@ impl Workbook {
             }
             bounds.push(p.cells.len());
             let p_ref: &Prepared = p;
+            let level = self.level;
             let last = bounds.len() - 2;
             let chunks = par_map(bounds.len() - 1, |k| {
                 // The empty rows that belong between this chunk's first row and the next chunk's.
@@ -620,11 +622,12 @@ impl Workbook {
                 let to = if k == last { u32::MAX } else { p_ref.cells[bounds[k + 1]].row };
                 let empty = &p_ref.empty_rows;
                 let (a, b) = (empty.partition_point(|&r| r < from), empty.partition_point(|&r| r < to));
-                render_rows(p_ref, &ws.results, &ws.rows, bounds[k]..bounds[k + 1], &empty[a..b])
+                let xml = render_rows(p_ref, &ws.results, &ws.rows, bounds[k]..bounds[k + 1], &empty[a..b]);
+                Chunk::Deflated(deflate_piece(&xml, level))
             });
-            let mut all = vec![render_head(ws, p, i == self.active)];
+            let mut all = vec![Chunk::Raw(render_head(ws, p, i == self.active))];
             all.extend(chunks);
-            all.push(render_tail(ws, p));
+            all.push(Chunk::Raw(render_tail(ws, p)));
             parts.push(NewPart { name: format!("xl/worksheets/sheet{}.xml", i + 1), chunks: all });
             overrides.push((
                 format!("/xl/worksheets/sheet{}.xml", i + 1),

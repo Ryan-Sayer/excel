@@ -245,12 +245,33 @@ impl Read for PartReader<'_> {
 /// so they can be compressed in parallel.
 pub(crate) struct NewPart {
     pub name: String,
-    pub chunks: Vec<Vec<u8>>,
+    pub chunks: Vec<Chunk>,
+}
+
+/// A piece of a part: bytes still to compress, or bytes already compressed by [`deflate_piece`] (so
+/// the uncompressed bytes need not be kept until the package is written).
+pub(crate) enum Chunk {
+    Raw(Vec<u8>),
+    Deflated(Deflated),
+}
+
+/// A piece compressed ahead of time: not the end of its part's stream, so pieces join one after another.
+pub(crate) struct Deflated {
+    crc: crc32fast::Hasher,
+    size: u64,
+    data: Vec<u8>,
+}
+
+/// Compresses a piece that is not the end of its part (the part's last chunk must come after it).
+pub(crate) fn deflate_piece(bytes: &[u8], level: u32) -> Deflated {
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(bytes);
+    Deflated { crc, size: bytes.len() as u64, data: deflate(bytes, level, false) }
 }
 
 impl NewPart {
     pub fn whole(name: impl Into<String>, bytes: Vec<u8>) -> Self {
-        NewPart { name: name.into(), chunks: vec![bytes] }
+        NewPart { name: name.into(), chunks: vec![Chunk::Raw(bytes)] }
     }
 }
 
@@ -309,43 +330,79 @@ pub(crate) fn par_map<R: Send>(n: usize, f: impl Fn(usize) -> R + Sync) -> Vec<R
     results.into_iter().map(|(_, r)| r).collect()
 }
 
-struct Packed {
+struct Packed<'a> {
     crc: u32,
     size: u64,
-    data: Vec<u8>,
+    /// The compressed stream, in pieces (joined only as they are written out).
+    data: Vec<std::borrow::Cow<'a, [u8]>>,
 }
 
-fn pack_all(parts: &[&NewPart], level: u32) -> Vec<Packed> {
-    // Every (part, piece) pair is a task; big chunks are cut into 1 MB pieces.
-    let mut tasks: Vec<(usize, &[u8], bool)> = Vec::new();
-    for (p, part) in parts.iter().enumerate() {
-        let mut pieces: Vec<&[u8]> = Vec::new();
-        for chunk in &part.chunks {
-            pieces.extend(chunk.chunks(CHUNK));
-        }
-        if pieces.is_empty() {
-            pieces.push(&[]);
-        }
-        let last = pieces.len() - 1;
-        tasks.extend(pieces.into_iter().enumerate().map(|(i, piece)| (p, piece, i == last)));
+impl Packed<'_> {
+    fn len(&self) -> usize {
+        self.data.iter().map(|d| d.len()).sum()
     }
-    let done = par_map(tasks.len(), |t| {
-        let (_, piece, last) = tasks[t];
+}
+
+fn pack_all<'a>(parts: &[&'a NewPart], level: u32) -> Vec<Packed<'a>> {
+    use std::borrow::Cow;
+    // Every raw piece is a task (big chunks are cut into 1 MB pieces); pieces compressed already pass
+    // through. A part's very last piece ends the stream, so a part ending on a compressed piece gets
+    // an empty last piece to do that.
+    enum Slot<'a> {
+        Task(usize),
+        Ready(&'a Deflated),
+    }
+    let mut tasks: Vec<(&'a [u8], bool)> = Vec::new();
+    let mut slots: Vec<Vec<Slot<'a>>> = Vec::with_capacity(parts.len());
+    for part in parts {
+        let mut mine: Vec<Slot<'a>> = Vec::new();
+        for chunk in &part.chunks {
+            match chunk {
+                Chunk::Raw(bytes) => {
+                    for piece in bytes.chunks(CHUNK) {
+                        mine.push(Slot::Task(tasks.len()));
+                        tasks.push((piece, false));
+                    }
+                }
+                Chunk::Deflated(d) => mine.push(Slot::Ready(d)),
+            }
+        }
+        match mine.last() {
+            Some(Slot::Task(t)) => tasks[*t].1 = true,
+            _ => {
+                mine.push(Slot::Task(tasks.len()));
+                tasks.push((&[], true));
+            }
+        }
+        slots.push(mine);
+    }
+    let mut done: Vec<Option<Deflated>> = par_map(tasks.len(), |t| {
+        let (piece, last) = tasks[t];
         let mut crc = crc32fast::Hasher::new();
         crc.update(piece);
-        (crc, piece.len() as u64, deflate(piece, level, last))
+        Some(Deflated { crc, size: piece.len() as u64, data: deflate(piece, level, last) })
     });
-    let mut packed: Vec<Packed> = parts.iter().map(|_| Packed { crc: 0, size: 0, data: Vec::new() }).collect();
-    let mut hashers: Vec<crc32fast::Hasher> = parts.iter().map(|_| crc32fast::Hasher::new()).collect();
-    for ((p, _, _), (crc, len, data)) in tasks.iter().zip(done) {
-        hashers[*p].combine(&crc);
-        packed[*p].size += len;
-        packed[*p].data.extend_from_slice(&data);
-    }
-    for (p, h) in hashers.into_iter().enumerate() {
-        packed[p].crc = h.finalize();
-    }
-    packed
+    slots
+        .into_iter()
+        .map(|mine| {
+            let mut hasher = crc32fast::Hasher::new();
+            let mut packed = Packed { crc: 0, size: 0, data: Vec::with_capacity(mine.len()) };
+            for slot in mine {
+                let (crc, size, data) = match slot {
+                    Slot::Task(t) => {
+                        let d = done[t].take().expect("each task is used once");
+                        (d.crc, d.size, Cow::Owned(d.data))
+                    }
+                    Slot::Ready(d) => (d.crc.clone(), d.size, Cow::Borrowed(d.data.as_slice())),
+                };
+                hasher.combine(&crc);
+                packed.size += size;
+                packed.data.push(data);
+            }
+            packed.crc = hasher.finalize();
+            packed
+        })
+        .collect()
 }
 
 /// Seconds since 1970 (UTC), now.
@@ -372,14 +429,18 @@ pub(crate) fn write_package(items: Vec<Item<'_>>, level: u32, at: Option<u64>) -
             Item::Copy(..) => None,
         })
         .collect();
-    let mut packed = pack_all(&new_parts, level).into_iter();
-    let total: usize = new_parts.iter().map(|p| p.chunks.iter().map(Vec::len).sum::<usize>() / 4).sum();
-    let mut out: Vec<u8> = Vec::with_capacity(total + 4096);
+    let packed = pack_all(&new_parts, level).into_iter();
+    let packed: Vec<Packed<'_>> = packed.collect();
+    let total: usize = packed.iter().map(Packed::len).sum::<usize>()
+        + items.iter().map(|i| if let Item::Copy(_, e) = i { e.compressed as usize } else { 0 }).sum::<usize>();
+    let mut packed = packed.into_iter();
+    let mut out: Vec<u8> = Vec::with_capacity(total + 64 * items.len() + 4096);
     let mut central: Vec<u8> = Vec::new();
     let (now_time, now_date) = dos_at(at.unwrap_or_else(unix_now));
     let mut count: u64 = 0;
     for item in &items {
-        let (name, method, flags, crc, size, data, time, date): (&str, u16, u16, u32, u64, &[u8], u16, u16);
+        let (name, method, flags, crc, size, time, date): (&str, u16, u16, u32, u64, u16, u16);
+        let data: Vec<&[u8]>;
         let packed_part;
         match item {
             Item::New(part) => {
@@ -389,7 +450,7 @@ pub(crate) fn write_package(items: Vec<Item<'_>>, level: u32, at: Option<u64>) -
                 flags = 0;
                 crc = packed_part.crc;
                 size = packed_part.size;
-                data = &packed_part.data;
+                data = packed_part.data.iter().map(|d| d.as_ref()).collect();
                 time = now_time;
                 date = now_date;
             }
@@ -400,13 +461,14 @@ pub(crate) fn write_package(items: Vec<Item<'_>>, level: u32, at: Option<u64>) -
                 flags = entry.flags & !0x0008 & !0x0001;
                 crc = entry.crc;
                 size = entry.size;
-                data = archive.raw(entry)?;
+                data = vec![archive.raw(entry)?];
                 time = entry.dos_time;
                 date = entry.dos_date;
             }
         }
         let offset = out.len() as u64;
-        if offset > u32::MAX as u64 || size > u32::MAX as u64 || data.len() as u64 > u32::MAX as u64 {
+        let data_len: usize = data.iter().map(|d| d.len()).sum();
+        if offset > u32::MAX as u64 || size > u32::MAX as u64 || data_len as u64 > u32::MAX as u64 {
             return Err(Error::Unsupported("workbooks over 4 GB are not supported".into()));
         }
         let flags = if name.is_ascii() { flags } else { flags | 0x0800 };
@@ -418,13 +480,15 @@ pub(crate) fn write_package(items: Vec<Item<'_>>, level: u32, at: Option<u64>) -
         header.extend_from_slice(&time.to_le_bytes());
         header.extend_from_slice(&date.to_le_bytes());
         header.extend_from_slice(&crc.to_le_bytes());
-        header.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        header.extend_from_slice(&(data_len as u32).to_le_bytes());
         header.extend_from_slice(&(size as u32).to_le_bytes());
         header.extend_from_slice(&(name.len() as u16).to_le_bytes());
         header.extend_from_slice(&0u16.to_le_bytes());
         header.extend_from_slice(name.as_bytes());
         out.extend_from_slice(&header);
-        out.extend_from_slice(data);
+        for piece in &data {
+            out.extend_from_slice(piece);
+        }
 
         central.extend_from_slice(&CENTRAL.to_le_bytes());
         central.extend_from_slice(&20u16.to_le_bytes());
@@ -462,7 +526,7 @@ mod tests {
         let small = b"hello".to_vec();
         let bytes = write_package(
             vec![
-                Item::New(NewPart { name: "big.xml".into(), chunks: vec![text[..5_000_000].to_vec(), text[5_000_000..].to_vec()] }),
+                Item::New(NewPart { name: "big.xml".into(), chunks: vec![Chunk::Raw(text[..5_000_000].to_vec()), Chunk::Raw(text[5_000_000..].to_vec())] }),
                 Item::New(NewPart::whole("small.txt", small.clone())),
                 Item::New(NewPart::whole("empty", Vec::new())),
             ],
