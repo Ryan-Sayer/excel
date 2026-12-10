@@ -84,7 +84,11 @@ impl<'wb> Range<'wb> {
         {
             return Self::read_whole(workbook, sheet, clip);
         }
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
+        // No more workers than the sheet has chunks: starting a thread costs more than parsing a small
+        // sheet. A size the package misstates only changes how many threads are used.
+        let size = workbook.archive.entry(part).map_or(u64::MAX, |e| e.size);
+        let chunks = usize::try_from(size / CHUNK_BYTES as u64).unwrap_or(usize::MAX).saturating_add(1);
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16).min(chunks);
         if formulas || threads < 2 || workbook.is_xls() || workbook.xlsb.is_some() {
             return Self::read_serial(rows, clip);
         }
