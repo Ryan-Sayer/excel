@@ -78,6 +78,12 @@ fn keep(slot: Slot, row_text: &str, text: &mut String) -> Slot {
 impl<'wb> Range<'wb> {
     pub(crate) fn read(workbook: &'wb Workbook, part: &str, clip: Option<Area>, formulas: bool) -> Result<Self> {
         let rows = workbook.rows_of_part(part)?.with_formulas(formulas);
+        if !formulas
+            && workbook.xls.is_some()
+            && let Some(sheet) = part.strip_prefix("xls:").and_then(|i| i.parse::<usize>().ok())
+        {
+            return Self::read_whole(workbook, sheet, clip);
+        }
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
         if formulas || threads < 2 || workbook.is_xls() || workbook.xlsb.is_some() {
             return Self::read_serial(rows, clip);
@@ -87,6 +93,70 @@ impl<'wb> Range<'wb> {
             // Some row had no number, so rows must be counted in order.
             None => Self::read_serial(workbook.rows_of_part(part)?, clip),
         }
+    }
+
+    /// A sheet that was read whole when the workbook was opened (`.xls`, `.ods`, CSV): its cells are
+    /// copied straight into the grid. Shared strings stay references into the workbook's table.
+    fn read_whole(workbook: &'wb Workbook, sheet: usize, clip: Option<Area>) -> Result<Self> {
+        let data = workbook.xls.as_ref().expect("checked by the caller");
+        let rows = data.rows.get(sheet).map_or(&[][..], Vec::as_slice);
+        // Rows are in order: skip straight to the clip's first row.
+        let rows = match clip {
+            Some(a) => {
+                let from = rows.partition_point(|r| r.index < a.first_row);
+                let to = rows.partition_point(|r| r.index <= a.last_row);
+                &rows[from..to]
+            }
+            None => rows,
+        };
+        let wanted = |row: u32, c: &crate::read::rows::RawCell| c.slot != Slot::Empty && clip.is_none_or(|a| a.contains(row, c.col));
+        // The area, and how much inline text the sheet holds.
+        let mut bounds: Option<Area> = None;
+        let mut inline = 0usize;
+        let mut found = 0usize;
+        for r in rows {
+            for c in r.cells.iter().filter(|c| wanted(r.index, c)) {
+                if let Slot::Inline(_, l) = c.slot {
+                    inline += l as usize;
+                }
+                found += 1;
+                bounds = Some(match bounds {
+                    None => Area::new(r.index, c.col, r.index, c.col),
+                    Some(a) => Area::new(a.first_row.min(r.index), a.first_col.min(c.col), a.last_row.max(r.index), a.last_col.max(c.col)),
+                });
+            }
+        }
+        let area = clip.or(bounds);
+        let n = area.map_or(0, |a| a.height() as usize * a.width() as usize);
+        if n > 1 << 26 && n / 64 > found {
+            return Err(Error::Unsupported(format!(
+                "the sheet's area ({} rows by {} columns) is too sparse to hold as a grid; read it with `rows` or `range_in` instead",
+                area.map_or(0, |a| a.height()),
+                area.map_or(0, |a| a.width())
+            )));
+        }
+        // Most of the text is this sheet's (a CSV, a one-sheet file): one copy of all of it keeps every
+        // offset as it is. Otherwise copy each cell's text.
+        let whole_text = inline > data.text.len() / 2;
+        let mut range = Range {
+            workbook,
+            area,
+            slots: vec![Slot::Empty; n],
+            styles: vec![0; n],
+            text: if whole_text { data.text.clone() } else { String::with_capacity(inline) },
+            formulas: None,
+        };
+        if bounds.is_none() {
+            return Ok(range);
+        }
+        for r in rows {
+            for c in r.cells.iter().filter(|c| wanted(r.index, c)) {
+                let Some(i) = range.index(r.index, c.col) else { continue };
+                range.slots[i] = if whole_text { c.slot } else { keep(c.slot, &data.text, &mut range.text) };
+                range.styles[i] = c.style;
+            }
+        }
+        Ok(range)
     }
 
     fn read_serial(mut rows: Rows<'wb>, clip: Option<Area>) -> Result<Self> {
@@ -282,6 +352,17 @@ impl<'wb> Range<'wb> {
                 self.workbook.value_of(self.slots[row * a.width() as usize + col], &self.text)
             }
             _ => Value::Empty,
+        }
+    }
+
+    /// The shared-string number of a text cell that uses the workbook's string table, or `None`.
+    /// Cells with the same number hold the same text, so a caller can make that text once (the Python
+    /// bindings make one Python string for all of them).
+    #[doc(hidden)]
+    pub fn string_id(&self, row: u32, col: u16) -> Option<u32> {
+        match self.slots[self.index(row, col)?] {
+            Slot::Shared(i) => Some(i),
+            _ => None,
         }
     }
 

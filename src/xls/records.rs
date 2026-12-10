@@ -14,19 +14,27 @@ pub(super) fn bad(why: impl std::fmt::Display) -> Error {
 /// One record, with the CONTINUE records that carry on from it.
 pub(super) struct Record<'a> {
     pub kind: u16,
-    pub parts: Vec<&'a [u8]>,
+    first: [&'a [u8]; 1],
+    /// Every part, the first included, but only when a CONTINUE follows: almost every record is one
+    /// part, and not allocating for those keeps reading a sheet of cells fast.
+    continued: Vec<&'a [u8]>,
 }
 
 impl<'a> Record<'a> {
     /// The record's first part, which is the whole body unless a CONTINUE follows.
     pub fn body(&self) -> &'a [u8] {
-        self.parts[0]
+        self.first[0]
+    }
+
+    /// The record's parts: its body, then each CONTINUE's.
+    pub fn parts(&self) -> &[&'a [u8]] {
+        if self.continued.is_empty() { &self.first } else { &self.continued }
     }
 
     /// Every part joined, for records whose content is plain bytes (tokens, tables of numbers) and
     /// where a CONTINUE adds no restated text flag.
     pub fn joined(&self) -> std::borrow::Cow<'a, [u8]> {
-        if self.parts.len() == 1 { std::borrow::Cow::Borrowed(self.parts[0]) } else { std::borrow::Cow::Owned(self.parts.concat()) }
+        if self.continued.is_empty() { std::borrow::Cow::Borrowed(self.first[0]) } else { std::borrow::Cow::Owned(self.continued.concat()) }
     }
 }
 
@@ -36,7 +44,7 @@ pub(super) fn record_at(stream: &[u8], at: usize) -> Option<(Record<'_>, usize)>
     let kind = u16::from_le_bytes([head[0], head[1]]);
     let len = u16::from_le_bytes([head[2], head[3]]) as usize;
     let body = stream.get(at + 4..at + 4 + len)?;
-    let mut parts = vec![body];
+    let mut continued = Vec::new();
     let mut next = at + 4 + len;
     while let Some(h) = stream.get(next..next + 4) {
         if u16::from_le_bytes([h[0], h[1]]) != CONTINUE {
@@ -44,10 +52,13 @@ pub(super) fn record_at(stream: &[u8], at: usize) -> Option<(Record<'_>, usize)>
         }
         let l = u16::from_le_bytes([h[2], h[3]]) as usize;
         let Some(b) = stream.get(next + 4..next + 4 + l) else { break };
-        parts.push(b);
+        if continued.is_empty() {
+            continued.push(body);
+        }
+        continued.push(b);
         next += 4 + l;
     }
-    Some((Record { kind, parts }, next))
+    Some((Record { kind, first: [body], continued }, next))
 }
 
 /// A cursor over a record and its CONTINUE parts. Where text is cut by a CONTINUE, the next part starts

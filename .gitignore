@@ -1,2 +1,8 @@
 target/
 /tests/private/
+__pycache__/
+.pytest_cache/
+*.pyd
+*.so
+/python/dist/
+*.pdb

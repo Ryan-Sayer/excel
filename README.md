@@ -91,6 +91,12 @@ while let Some(row) = rows.next_row()? {
 - [`examples/`](examples) has runnable programs, with a [README](examples/README.md) listing them.
 - [`CHANGELOG.md`](CHANGELOG.md) says what changed in each version.
 
+## From Python
+
+[`python/`](python) builds `excel-rs`, a Python package over this crate: reading every format here,
+password-protected workbooks, writing with formats, formulas and tables, and pandas and polars
+helpers. See its [README](python/README.md).
+
 ## What it does
 
 | Format | Read | Write | Edit in place |

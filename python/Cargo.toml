@@ -1,0 +1,28 @@
+[package]
+name = "excel-python"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Python bindings for the excel crate, published to PyPI as excel-rs."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Ryan-Sayer/excel"
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+excel = { path = "..", features = ["encryption"] }
+# abi3-py310: one wheel per platform works on every CPython from 3.10 on.
+pyo3 = { version = "0.30.1", features = ["abi3-py310"] }
+self_cell = "1.3.0"
+# Sheets as Arrow tables for polars, pyarrow, pandas and DuckDB, handed over through the C stream interface.
+arrow-array = { version = "60", default-features = false, features = ["ffi"] }
+arrow-schema = { version = "60", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
