@@ -35,6 +35,7 @@ from os import PathLike
 from typing import IO, Any, List, Optional, Sequence, Union
 
 from ._native import (
+    ArrowTable,
     CellError,
     Editor,
     ExcelError,
@@ -60,6 +61,7 @@ except PackageNotFoundError:  # running from a source tree
     __version__ = "0.0.0"
 
 __all__ = [
+    "ArrowTable",
     "CellError",
     "Editor",
     "ExcelError",
@@ -146,11 +148,25 @@ def read_pandas(
     """A sheet as a pandas DataFrame.
 
     Empty rows and columns around the data are dropped (unless you give ``area``). ``header`` is the
-    row, counted from the first row of data, that holds the column names; ``None`` for none. Error
-    cells come through as :class:`CellError` objects.
+    row, counted from the first row of data, that holds the column names; ``None`` for none.
+
+    With pyarrow installed (``pip install excel-rs[pandas]``) the columns are built in Rust and
+    typed as :meth:`Workbook.to_arrow` describes: dates become ``datetime64``, a column mixing kinds
+    becomes text and error cells give their text. Without it, cells come through as Python values
+    (error cells as :class:`CellError`).
     """
     import pandas as pd
 
+    try:
+        import pyarrow as pa
+    except ImportError:  # no pyarrow: build the frame from Python values
+        pa = None
+    if pa is not None:
+        table = pa.table(_book(source, password).to_arrow(sheet, area=area, header=header))
+        df = table.to_pandas(date_as_object=False)
+        if header is None:
+            df.columns = range(len(df.columns))
+        return df
     rows = _grid(source, sheet, area, password)
     if header is None:
         return pd.DataFrame(rows)
@@ -167,25 +183,13 @@ def read_polars(
     area: Optional[str] = None,
     password: Optional[str] = None,
 ):
-    """A sheet as a polars DataFrame. The first row of data holds the column names unless
-    ``header=False``. A column mixing kinds of value (numbers and text, say) becomes text."""
+    """A sheet as a polars DataFrame, built in Rust and handed over as Arrow. Empty rows and columns
+    around the data are dropped (unless you give ``area``). The first row of data holds the column
+    names unless ``header=False``. Column types are as :meth:`Workbook.to_arrow` describes; a column
+    mixing kinds of value (numbers and text, say) becomes text."""
     import polars as pl
 
-    rows = _grid(source, sheet, area, password)
-    if not rows:
-        return pl.DataFrame()
-    if header:
-        names, rows = _headings(rows[0]), rows[1:]
-    else:
-        names = [f"column_{i}" for i in range(len(rows[0]))]
-    columns = {}
-    for i, name in enumerate(names):
-        values = [r[i] if not isinstance(r[i], CellError) else str(r[i]) for r in rows]
-        kinds = {type(v) for v in values if v is not None}
-        if len(kinds) > 1 and not kinds <= {int, float}:
-            values = [None if v is None else str(v) for v in values]
-        columns[name] = values
-    return pl.DataFrame(columns, strict=False)
+    return pl.DataFrame(_book(source, password).to_arrow(sheet, area=area, header=0 if header else None))
 
 
 def _frame_rows(df: Any, index: bool):

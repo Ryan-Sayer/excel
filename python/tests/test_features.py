@@ -180,3 +180,67 @@ def test_editor_with_password(tmp_path):
     assert excel_rs.open(ed.to_bytes()).read("S") == [["secret", "more"]]
     ed.save(tmp_path / "x.xlsx", password="new")
     assert excel_rs.open(tmp_path / "x.xlsx", password="new").read("S")[0][0] == "secret"
+
+
+def typed_book() -> bytes:
+    w = excel_rs.Writer()
+    s = w.add_sheet("T")
+    s.write_row(2, 1, ["num", "flag", "day", "stamp", "clock", "mixed", "err", "", "num"])
+    s.write_row(3, 1, [1.5, True, dt.date(2026, 1, 2), dt.datetime(2026, 1, 2, 3, 4, 5), dt.time(6, 7, 8), 1, excel_rs.CellError("#N/A"), None, 2])
+    s.write_row(4, 1, [None, False, None, dt.date(2026, 1, 3), dt.time(23, 0), "x", "fine", None, 3])
+    s.write_row(5, 1, [3, None, dt.date(2026, 1, 4), None, None, True, None, None, 4])
+    return w.to_bytes()
+
+
+def test_to_arrow_with_polars():
+    pl = pytest.importorskip("polars")
+    df = excel_rs.read_polars(typed_book())
+    assert df.columns == ["num", "flag", "day", "stamp", "clock", "mixed", "err", "Unnamed: 7", "num.1"]
+    assert df.schema["num"] == pl.Float64
+    assert df.schema["flag"] == pl.Boolean
+    assert df.schema["day"] == pl.Date
+    assert df.schema["stamp"] == pl.Datetime("us")
+    assert df.schema["clock"] == pl.Time
+    assert df.schema["mixed"] == pl.String
+    assert df["num"].to_list() == [1.5, None, 3.0]
+    assert df["day"].to_list() == [dt.date(2026, 1, 2), None, dt.date(2026, 1, 4)]
+    assert df["stamp"].to_list() == [dt.datetime(2026, 1, 2, 3, 4, 5), dt.datetime(2026, 1, 3), None]
+    assert df["clock"].to_list() == [dt.time(6, 7, 8), dt.time(23, 0), None]
+    assert df["mixed"].to_list() == ["1.0", "x", "True"]
+    assert df["err"].to_list() == ["#N/A", "fine", None]
+    assert df["Unnamed: 7"].null_count() == 3
+
+
+def test_to_arrow_options():
+    pl = pytest.importorskip("polars")
+    book = excel_rs.open(typed_book())
+    table = book.to_arrow(header=None)
+    assert table.num_rows == 4 and len(table) == 4
+    assert table.column_names[0] == "column_0"
+    assert pl.DataFrame(table)["column_0"].to_list() == ["num", "1.5", None, "3.0"]
+    part = pl.DataFrame(book.to_arrow(area="B3:C6"))
+    assert part.columns == ["num", "flag"] and part.height == 3
+    assert pl.DataFrame(book.to_arrow(header=1)).columns[0] == "1.5"
+    assert book.to_arrow(header=10).num_rows == 0
+    empty = excel_rs.Writer()
+    empty.add_sheet("E")
+    assert excel_rs.open(empty.to_bytes()).to_arrow().num_rows == 0
+    # a big sheet goes through the threaded path and must agree with the plain reader
+    w = excel_rs.Writer()
+    s = w.add_sheet("Big")
+    s.write_row(0, 0, ["a", "b", "c"])
+    s.write_rows(1, 0, [[i, f"t{i}", i % 2 == 0] for i in range(30_000)])
+    df = excel_rs.read_polars(w.to_bytes())
+    assert df.height == 30_000 and df["a"].sum() == sum(range(30_000)) and df["b"][29_999] == "t29999"
+
+
+def test_to_arrow_with_pyarrow_and_pandas():
+    pa = pytest.importorskip("pyarrow")
+    pytest.importorskip("pandas")
+    t = pa.table(excel_rs.open(typed_book()).to_arrow())
+    assert t.schema.field("day").type == pa.date32()
+    assert t.schema.field("stamp").type == pa.timestamp("us")
+    df = excel_rs.read_pandas(typed_book())
+    assert df["num"].tolist()[0] == 1.5
+    assert str(df["day"].dtype).startswith("datetime64")
+    assert list(excel_rs.read_pandas(typed_book(), header=None).columns) == list(range(9))

@@ -1,6 +1,8 @@
 //! Python bindings for the `excel` crate. The Python package is `excel_rs`; this is its native part,
 //! `excel_rs._native`. The pandas and polars helpers live in `excel_rs/__init__.py`.
 
+mod arrow;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -499,6 +501,19 @@ impl Workbook {
             out.append(row)?;
         }
         Ok(out)
+    }
+
+    /// A sheet as an Arrow table, built in Rust: give it to `polars.DataFrame()`, `pyarrow.table()`
+    /// or DuckDB. Empty rows and columns around the data are dropped (unless you give `area`).
+    /// `header` is the row, counted from the first row of data, holding the column names; `None` for
+    /// none (columns are then `column_0`, `column_1`, …).
+    ///
+    /// Each column gets one type: numbers → float64, TRUE/FALSE → boolean, dates → date, dates with
+    /// times → timestamp, times → time, text → string. A column mixing kinds becomes text, and error
+    /// cells give their text (`"#N/A"`).
+    #[pyo3(signature = (sheet = None, *, area = None, header = Some(0)))]
+    fn to_arrow(&self, py: Python<'_>, sheet: Option<&Bound<'_, PyAny>>, area: Option<&str>, header: Option<u32>) -> R<arrow::ArrowTable> {
+        arrow::to_arrow(&self.inner, py, sheet, area, header)
     }
 
     /// The merged areas on a sheet, such as `["A1:C1", "B4:B6"]`.
@@ -1726,6 +1741,8 @@ fn parse_cell(cell: &str) -> R<(u32, u16)> {
 
 #[pymodule]
 mod _native {
+    #[pymodule_export]
+    use super::arrow::ArrowTable;
     #[pymodule_export]
     use super::{
         CellError, Editor, ExcelError, Format, Formula, PasswordRequiredError, RowIter, SheetNotFoundError, Workbook, Worksheet, Writer,
