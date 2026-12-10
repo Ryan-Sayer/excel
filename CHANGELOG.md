@@ -7,6 +7,22 @@ bumps the minor number).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-10
+
+### Fixed
+
+- **.xlsb:** reading a big sheet no longer panics when a record's header lands across the edge of the
+  read window.
+- **.xls written over about 3.5 MB** are now compound files of version 3 with DIFAT sectors, as Excel
+  writes them, so every reader opens them (version 4 files were refused by some).
+
+### Changed
+
+- **.xls reading** streams cells straight into rows and copies a record only when it continues into
+  another, so whole sheets read with far less copying.
+- **.ods reading** inflates `content.xml` a piece at a time instead of whole, reads each cell's attributes
+  in one pass and unescapes text only when it is used: less memory and less work per cell.
+
 ## [0.4.0] - 2026-12-10
 
 ### Added
@@ -259,7 +275,9 @@ First release, published as `excel`.
   module; the `cell` module and `Area`; `is_open_in_excel`.
 - Dual licence, MIT or Apache-2.0.
 
-[Unreleased]: https://github.com/Ryan-Sayer/excel/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Ryan-Sayer/excel/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/Ryan-Sayer/excel/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/Ryan-Sayer/excel/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Ryan-Sayer/excel/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/Ryan-Sayer/excel/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Ryan-Sayer/excel/compare/v0.1.1...v0.2.0
