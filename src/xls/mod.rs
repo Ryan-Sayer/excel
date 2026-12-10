@@ -242,7 +242,7 @@ fn parse(stream: &[u8]) -> Result<XlsBook> {
                 if biff5 {
                     byte_string(body, 2, false, globals.codepage, &mut code)?;
                 } else {
-                    let mut c = Cursor::new(&rec.parts);
+                    let mut c = Cursor::new(rec.parts());
                     c.skip(2)?;
                     c.unicode_string(&mut code)?;
                 }
@@ -257,7 +257,7 @@ fn parse(stream: &[u8]) -> Result<XlsBook> {
                 if biff5 {
                     byte_string(body, 6, false, globals.codepage, &mut name)?;
                 } else {
-                    let mut c = Cursor::new(&rec.parts);
+                    let mut c = Cursor::new(rec.parts());
                     c.skip(6)?;
                     let count = c.u8()? as usize;
                     let flags = c.u8()?;
@@ -277,7 +277,7 @@ fn parse(stream: &[u8]) -> Result<XlsBook> {
                 bound.push(Bound { name, offset, visibility, kind });
             }
             SST if !biff5 => {
-                let mut c = Cursor::new(&rec.parts);
+                let mut c = Cursor::new(rec.parts());
                 c.skip(4)?;
                 let unique = c.u32()? as usize;
                 let mut s = String::new();
@@ -314,6 +314,92 @@ fn parse(stream: &[u8]) -> Result<XlsBook> {
     Ok(XlsBook { sheets, data, strings, styles, date1904, names })
 }
 
+/// Collects a sheet's cells into rows as they are read. Excel writes them in order (row blocks, each
+/// row's cells left to right), so they go straight into their row; a file that breaks the order is
+/// sorted at the end, a later cell in the same place winning, as Excel does.
+#[derive(Default)]
+struct CellSink {
+    rows: Vec<XlsRow>,
+    /// The cells of the row being read.
+    current: Vec<RawCell>,
+    current_row: u32,
+    /// Every cell, kept only once the order has been broken.
+    loose: Option<Vec<(u32, RawCell)>>,
+}
+
+impl CellSink {
+    fn push(&mut self, row: u32, cell: RawCell) {
+        if let Some(loose) = self.loose.as_mut() {
+            loose.push((row, cell));
+            return;
+        }
+        if !self.current.is_empty() && row != self.current_row {
+            if row < self.current_row {
+                return self.go_loose(row, cell);
+            }
+            self.close_row();
+        }
+        match self.current.last_mut() {
+            Some(prev) if prev.col == cell.col => *prev = cell,
+            Some(prev) if prev.col > cell.col => self.go_loose(row, cell),
+            _ => {
+                self.current_row = row;
+                self.current.push(cell);
+            }
+        }
+    }
+
+    /// Changes the value of the cell just read (a formula's text comes in the record after it).
+    fn set_last(&mut self, row: u32, col: u16, slot: Slot) {
+        let last = match self.loose.as_mut() {
+            Some(loose) => loose.last_mut().filter(|(r, c)| *r == row && c.col == col).map(|(_, c)| c),
+            None => self.current.last_mut().filter(|c| self.current_row == row && c.col == col),
+        };
+        if let Some(cell) = last {
+            cell.slot = slot;
+        }
+    }
+
+    fn close_row(&mut self) {
+        // Exactly the room the row needs; `current` keeps its buffer for the next row.
+        let cells = self.current.as_slice().to_vec();
+        self.current.clear();
+        self.rows.push(XlsRow { index: self.current_row, cells });
+    }
+
+    fn go_loose(&mut self, row: u32, cell: RawCell) {
+        let mut loose: Vec<(u32, RawCell)> = Vec::new();
+        for r in self.rows.drain(..) {
+            loose.extend(r.cells.into_iter().map(|c| (r.index, c)));
+        }
+        loose.extend(self.current.drain(..).map(|c| (self.current_row, c)));
+        loose.push((row, cell));
+        self.loose = Some(loose);
+    }
+
+    fn finish(mut self) -> Vec<XlsRow> {
+        let Some(mut loose) = self.loose.take() else {
+            if !self.current.is_empty() {
+                self.close_row();
+            }
+            return self.rows;
+        };
+        loose.sort_by_key(|(row, cell)| (*row, cell.col)); // stable: a later cell stays after an earlier one
+        let mut rows: Vec<XlsRow> = Vec::new();
+        for run in loose.chunk_by(|a, b| a.0 == b.0) {
+            let mut cells: Vec<RawCell> = Vec::with_capacity(run.len());
+            for (_, cell) in run {
+                match cells.last_mut() {
+                    Some(prev) if prev.col == cell.col => *prev = *cell,
+                    _ => cells.push(*cell),
+                }
+            }
+            rows.push(XlsRow { index: run[0].0, cells });
+        }
+        rows
+    }
+}
+
 /// What reading one sheet gives.
 #[derive(Default)]
 struct SheetData {
@@ -326,7 +412,7 @@ struct SheetData {
 /// Keeps a formula's tokens (`cce`, the tokens, the data after them) and says where. `None` when the
 /// formula is split by a CONTINUE (the text then has no safe way to be put together) or too big.
 fn keep_tokens(ptg: &mut Vec<u8>, rec: &Record<'_>, header: usize) -> Option<(u32, u32)> {
-    if rec.parts.len() != 1 {
+    if rec.parts().len() != 1 {
         return None;
     }
     let body = rec.body();
@@ -352,14 +438,14 @@ fn read_sheet(
     sheet: &mut SheetData,
 ) -> Result<()> {
     let text = &mut data.text;
-    let mut found: Vec<(u32, RawCell)> = Vec::new();
+    let mut found = CellSink::default();
     let mut formulas: Vec<FormulaRef> = Vec::new();
     let number = |n: f64, style: u32| if styles.is_date(style) { Slot::Date(n) } else { Slot::Number(n) };
-    let push = |found: &mut Vec<(u32, RawCell)>, row: u16, col: u16, style: u16, slot: Slot| {
-        found.push((u32::from(row), RawCell { col, slot, style: u32::from(style), formula: None }));
+    let push = |found: &mut CellSink, row: u16, col: u16, style: u16, slot: Slot| {
+        found.push(u32::from(row), RawCell { col, slot, style: u32::from(style), formula: None });
     };
     // A formula whose result is text: the text follows in a STRING record.
-    let mut pending_text: Option<usize> = None;
+    let mut pending_text: Option<(u32, u16)> = None;
 
     let mut at = start;
     let mut depth = 0;
@@ -401,7 +487,7 @@ fn read_sheet(
                 if biff5 {
                     byte_string(b, 6, true, codepage, text)?;
                 } else {
-                    let mut c = Cursor::new(&rec.parts);
+                    let mut c = Cursor::new(rec.parts());
                     c.skip(6)?;
                     c.unicode_string(text)?;
                 }
@@ -419,7 +505,7 @@ fn read_sheet(
                 let slot = if result[6] == 0xFF && result[7] == 0xFF {
                     match result[0] {
                         0 => {
-                            pending_text = Some(found.len());
+                            pending_text = Some((u32::from(row), col));
                             Slot::Inline(text.len() as u32, 0)
                         }
                         1 => Slot::Bool(result[2] != 0),
@@ -435,15 +521,15 @@ fn read_sheet(
                 push(&mut found, row, col, style, slot);
             }
             STRING => {
-                if let Some(i) = pending_text.take() {
+                if let Some((row, col)) = pending_text.take() {
                     let start = text.len();
                     if biff5 {
                         byte_string(b, 0, true, codepage, text)?;
                     } else {
-                        let mut c = Cursor::new(&rec.parts);
+                        let mut c = Cursor::new(rec.parts());
                         c.unicode_string(text)?;
                     }
-                    found[i].1.slot = Slot::Inline(start as u32, (text.len() - start) as u32);
+                    found.set_last(row, col, Slot::Inline(start as u32, (text.len() - start) as u32));
                 }
             }
             SHRFMLA | ARRAY => {
@@ -475,19 +561,7 @@ fn read_sheet(
         }
     }
 
-    // Cells come in row blocks, nearly always in order; make sure, and let a later cell in the same
-    // place win, as Excel does.
-    found.sort_by_key(|(row, cell)| (*row, cell.col));
-    let mut rows: Vec<XlsRow> = Vec::new();
-    for (row, cell) in found {
-        match rows.last_mut() {
-            Some(last) if last.index == row => match last.cells.last_mut() {
-                Some(prev) if prev.col == cell.col => *prev = cell,
-                _ => last.cells.push(cell),
-            },
-            _ => rows.push(XlsRow { index: row, cells: vec![cell] }),
-        }
-    }
+    let rows = found.finish();
     sheet.rows = rows;
     formulas.sort_by_key(|f| (f.row, f.col));
     // The last formula written to a cell is the one it holds.

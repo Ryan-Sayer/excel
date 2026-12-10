@@ -115,7 +115,7 @@ impl Globals {
     }
 
     fn add_supbook(&mut self, rec: &Record<'_>) {
-        let mut c = Cursor::new(&rec.parts);
+        let mut c = Cursor::new(rec.parts());
         let Ok(count) = c.u16() else { return };
         let Ok(marker) = c.u16() else { return };
         let mut book = SupBook::default();
@@ -145,7 +145,7 @@ impl Globals {
 
     fn add_extern_name(&mut self, rec: &Record<'_>) {
         let Some(book) = self.supbooks.last_mut() else { return };
-        let mut c = Cursor::new(&rec.parts);
+        let mut c = Cursor::new(rec.parts());
         let mut name = String::new();
         let read = c.skip(6).and_then(|()| c.short_unicode_string(&mut name));
         book.names.push(if read.is_ok() { name } else { String::new() });

@@ -103,20 +103,21 @@ struct RowState {
     col: u32,
 }
 
-/// The cell being read.
+/// The cell being read. Attribute values are borrowed raw (still escaped) from the document, so a
+/// cell costs no allocation until its text or formula is kept.
 #[derive(Default)]
-struct CellState {
+struct CellState<'a> {
     covered: bool,
     repeat: u32,
-    value_type: Option<String>,
-    value: Option<String>,
-    date_value: Option<String>,
-    time_value: Option<String>,
-    boolean_value: Option<String>,
-    string_value: Option<String>,
+    value_type: Option<&'a [u8]>,
+    value: Option<&'a [u8]>,
+    date_value: Option<&'a [u8]>,
+    time_value: Option<&'a [u8]>,
+    boolean_value: Option<&'a [u8]>,
+    string_value: Option<&'a [u8]>,
     error: bool,
-    formula: Option<String>,
-    style: Option<String>,
+    formula: Option<&'a [u8]>,
+    style: Option<&'a [u8]>,
     span_cols: u32,
     span_rows: u32,
     text: String,
@@ -139,6 +140,8 @@ struct Parser {
     names: Vec<DefinedName>,
     date1904: bool,
     budget: usize,
+    /// The last cell style looked up, and what it gave.
+    last_style: (String, u32),
 }
 
 fn attr(t: &Tag<'_>, name: &[u8]) -> Option<String> {
@@ -146,7 +149,50 @@ fn attr(t: &Tag<'_>, name: &[u8]) -> Option<String> {
 }
 
 fn count(t: &Tag<'_>, name: &[u8]) -> u32 {
-    t.attr_str(name).and_then(|v| v.trim().parse::<u64>().ok()).map_or(1, |n| n.clamp(1, 1 << 31) as u32)
+    t.attr(name).map_or(1, count_of)
+}
+
+/// A repeat or span count: at least 1, and 1 when it is not a number.
+fn count_of(raw: &[u8]) -> u32 {
+    std::str::from_utf8(raw).ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(1, |n| n.clamp(1, 1 << 31) as u32)
+}
+
+/// Reads a `table-cell` in one pass over its attributes. Where an attribute appears twice (a
+/// `calcext:` copy beside the `office:` one), the first is kept.
+fn cell_state<'a>(t: &Tag<'a>, covered: bool) -> CellState<'a> {
+    let mut c = CellState { covered, repeat: 1, span_cols: 1, span_rows: 1, last_space: true, ..CellState::default() };
+    for (k, v) in t.attrs() {
+        let slot = match local(k) {
+            b"value-type" => {
+                if v == b"error" && k.starts_with(b"calcext") {
+                    c.error = true;
+                }
+                &mut c.value_type
+            }
+            b"value" => &mut c.value,
+            b"date-value" => &mut c.date_value,
+            b"time-value" => &mut c.time_value,
+            b"boolean-value" => &mut c.boolean_value,
+            b"string-value" => &mut c.string_value,
+            b"formula" => &mut c.formula,
+            b"style-name" => &mut c.style,
+            b"number-columns-repeated" => {
+                c.repeat = count_of(v);
+                continue;
+            }
+            b"number-columns-spanned" => {
+                c.span_cols = count_of(v);
+                continue;
+            }
+            b"number-rows-spanned" => {
+                c.span_rows = count_of(v);
+                continue;
+            }
+            _ => continue,
+        };
+        slot.get_or_insert(v);
+    }
+    c
 }
 
 /// A duration such as `PT12H30M00S` or `P1DT6H`, as days.
@@ -200,6 +246,7 @@ impl Parser {
             names: Vec::new(),
             date1904: false,
             budget: REPEAT_BUDGET,
+            last_style: (String::new(), 0),
         }
     }
 
@@ -260,13 +307,13 @@ impl Parser {
     }
 
     /// Reads one XML document: `styles.xml`, `content.xml` or a whole flat file.
-    fn document(&mut self, bytes: &[u8]) -> Result<()> {
+    fn document<'a>(&mut self, bytes: &'a [u8]) -> Result<()> {
         let mut r = Reader::new(bytes);
         let mut style: Option<(String, String)> = None;
         let mut data_style: Option<(String, numfmt::Builder)> = None;
         let mut sheet: Option<SheetState> = None;
         let mut row: Option<RowState> = None;
-        let mut cell: Option<CellState> = None;
+        let mut cell: Option<CellState<'a>> = None;
         let mut in_p = 0u32;
         loop {
             let event = r.next();
@@ -275,15 +322,29 @@ impl Parser {
                 Event::Text(t) => {
                     if let (Some(c), true) = (cell.as_mut(), in_p > 0) {
                         let text = crate::xml::unescape(t);
-                        for ch in text.chars() {
-                            if matches!(ch, ' ' | '\t' | '\n' | '\r') {
-                                if !c.last_space {
-                                    c.text.push(' ');
-                                    c.last_space = true;
+                        // Most text has no run of spaces or line breaks to fold: take it whole.
+                        let folds = text
+                            .as_bytes()
+                            .windows(2)
+                            .any(|w| matches!(w[0], b' ' | b'\t' | b'\n' | b'\r') && matches!(w[1], b' ' | b'\t' | b'\n' | b'\r'))
+                            || text.bytes().any(|b| matches!(b, b'\t' | b'\n' | b'\r'))
+                            || (c.last_space && text.starts_with(' '));
+                        if !folds {
+                            c.text.push_str(&text);
+                            if let Some(last) = text.bytes().last() {
+                                c.last_space = last == b' ';
+                            }
+                        } else {
+                            for ch in text.chars() {
+                                if matches!(ch, ' ' | '\t' | '\n' | '\r') {
+                                    if !c.last_space {
+                                        c.text.push(' ');
+                                        c.last_space = true;
+                                    }
+                                } else {
+                                    c.text.push(ch);
+                                    c.last_space = false;
                                 }
-                            } else {
-                                c.text.push(ch);
-                                c.last_space = false;
                             }
                         }
                         if c.text.len() > MAX_CELL_TEXT {
@@ -371,24 +432,7 @@ impl Parser {
                             }
                         }
                         b"table-cell" | b"covered-table-cell" if row.is_some() => {
-                            let c = CellState {
-                                covered: name == b"covered-table-cell",
-                                repeat: count(t, b"number-columns-repeated"),
-                                value_type: attr(t, b"value-type"),
-                                value: attr(t, b"value"),
-                                date_value: attr(t, b"date-value"),
-                                time_value: attr(t, b"time-value"),
-                                boolean_value: attr(t, b"boolean-value"),
-                                string_value: attr(t, b"string-value"),
-                                error: t.attrs().any(|(k, v)| local(k) == b"value-type" && v == b"error" && k.starts_with(b"calcext")),
-                                formula: attr(t, b"formula"),
-                                style: attr(t, b"style-name"),
-                                span_cols: count(t, b"number-columns-spanned"),
-                                span_rows: count(t, b"number-rows-spanned"),
-                                text: String::new(),
-                                paragraphs: 0,
-                                last_space: true,
-                            };
+                            let c = cell_state(t, name == b"covered-table-cell");
                             if is_start {
                                 cell = Some(c);
                             } else if let (Some(s), Some(rw)) = (sheet.as_mut(), row.as_mut()) {
@@ -524,14 +568,14 @@ impl Parser {
         Ok(())
     }
 
-    fn finish_cell(&mut self, c: CellState, sheet: &mut SheetState, row: &mut RowState) -> Result<()> {
+    fn finish_cell(&mut self, c: CellState<'_>, sheet: &mut SheetState, row: &mut RowState) -> Result<()> {
         let col = row.col;
         row.col = row.col.saturating_add(c.repeat);
         if c.covered || col > u32::from(MAX_COL) || sheet.row > MAX_ROW {
             return Ok(());
         }
         let slot = self.slot_of(&c);
-        let formula = c.formula.as_deref().filter(|f| !f.is_empty()).map(formula::from_openformula);
+        let formula = c.formula.map(crate::xml::unescape).filter(|f| !f.is_empty()).map(|f| formula::from_openformula(&f));
         if c.span_cols > 1 || c.span_rows > 1 {
             let last_row = sheet.row.saturating_add(c.span_rows - 1).min(MAX_ROW);
             let last_col = col.saturating_add(c.span_cols - 1).min(u32::from(MAX_COL)) as u16;
@@ -540,15 +584,27 @@ impl Parser {
         if slot == Slot::Empty && formula.is_none() {
             return Ok(());
         }
-        let style_name = c.style.clone().or_else(|| row.style.clone()).or_else(|| sheet.columns.get(col as usize).cloned().flatten());
-        let style = style_name.map_or(0, |n| self.xf_of(&n));
+        let own = c.style.map(crate::xml::unescape);
+        let style_name: Option<&str> =
+            own.as_deref().or(row.style.as_deref()).or_else(|| sheet.columns.get(col as usize).and_then(|s| s.as_deref()));
+        let style = match style_name {
+            None => 0,
+            // Neighbouring cells nearly always share a style: skip the lookup when this one does.
+            Some(n) if n == self.last_style.0 => self.last_style.1,
+            Some(n) => {
+                let xf = self.xf_of(n);
+                self.last_style = (n.to_string(), xf);
+                xf
+            }
+        };
         let slot = match slot {
             Slot::Inline(..) => {
                 if self.data.text.len() + c.text.len() >= u32::MAX as usize {
                     return Err(bad("there is more text than can be read"));
                 }
                 let start = self.data.text.len() as u32;
-                let text = c.string_value.as_deref().filter(|_| c.text.is_empty()).unwrap_or(&c.text);
+                let given = c.string_value.filter(|_| c.text.is_empty()).map(crate::xml::unescape);
+                let text = given.as_deref().unwrap_or(&c.text);
                 self.data.text.push_str(text);
                 Slot::Inline(start, text.len() as u32)
             }
@@ -568,28 +624,30 @@ impl Parser {
     }
 
     /// What the cell holds. Text is marked `Inline` here and stored by the caller.
-    fn slot_of(&self, c: &CellState) -> Slot {
-        let number = |v: &Option<String>| v.as_deref().and_then(|v| v.trim().parse::<f64>().ok()).filter(|n| n.is_finite());
-        let text_slot = || {
-            if c.text.is_empty() && c.string_value.as_deref().is_none_or(str::is_empty) { Slot::Empty } else { Slot::Inline(0, 0) }
+    fn slot_of<'a>(&self, c: &CellState<'a>) -> Slot {
+        let str_of = |v: Option<&'a [u8]>| v.map(crate::xml::unescape);
+        let number = |v: Option<&[u8]>| {
+            v.and_then(|v| std::str::from_utf8(v).ok()).and_then(|v| v.trim().parse::<f64>().ok()).filter(|n| n.is_finite())
         };
+        let text_slot = || if c.text.is_empty() && c.string_value.is_none_or(<[u8]>::is_empty) { Slot::Empty } else { Slot::Inline(0, 0) };
         let serial = |n: f64| if self.date1904 { n - 1462.0 } else { n };
-        match c.value_type.as_deref() {
+        match c.value_type.map(|v| v.trim_ascii()) {
             _ if c.error => Slot::Error(CellError::from_file(c.text.trim())),
-            Some("error") => {
-                Slot::Error(CellError::from_file(c.string_value.as_deref().filter(|s| !s.is_empty()).unwrap_or(c.text.trim())))
+            Some(b"error") => {
+                let given = str_of(c.string_value);
+                Slot::Error(CellError::from_file(given.as_deref().filter(|s| !s.is_empty()).unwrap_or(c.text.trim())))
             }
-            Some("float" | "percentage" | "currency") => number(&c.value).map_or(Slot::Empty, Slot::Number),
-            Some("date") => {
-                c.date_value.as_deref().and_then(|d| crate::date::parse_iso(d.trim())).map_or(Slot::Empty, |n| Slot::Date(serial(n)))
+            Some(b"float" | b"percentage" | b"currency") => number(c.value).map_or(Slot::Empty, Slot::Number),
+            Some(b"date") => {
+                str_of(c.date_value).and_then(|d| crate::date::parse_iso(d.trim())).map_or(Slot::Empty, |n| Slot::Date(serial(n)))
             }
-            Some("time") => c.time_value.as_deref().and_then(parse_duration).map_or(Slot::Empty, Slot::Date),
-            Some("boolean") => match c.boolean_value.as_deref().map(str::trim) {
+            Some(b"time") => str_of(c.time_value).and_then(|t| parse_duration(&t)).map_or(Slot::Empty, Slot::Date),
+            Some(b"boolean") => match str_of(c.boolean_value).as_deref().map(str::trim) {
                 Some("true") => Slot::Bool(true),
                 Some("false") => Slot::Bool(false),
                 _ => Slot::Empty,
             },
-            Some("string") | None => text_slot(),
+            Some(b"string") | None => text_slot(),
             Some(_) => text_slot(),
         }
     }
