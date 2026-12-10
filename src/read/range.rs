@@ -355,6 +355,17 @@ impl<'wb> Range<'wb> {
         }
     }
 
+    /// The shared-string number of a text cell that uses the workbook's string table, or `None`.
+    /// Cells with the same number hold the same text, so a caller can make that text once (the Python
+    /// bindings make one Python string for all of them).
+    #[doc(hidden)]
+    pub fn string_id(&self, row: u32, col: u16) -> Option<u32> {
+        match self.slots[self.index(row, col)?] {
+            Slot::Shared(i) => Some(i),
+            _ => None,
+        }
+    }
+
     /// The style number of the cell at a sheet position (0, the default style, if there is none).
     /// [`Workbook::number_format`] turns it into a number format code.
     pub fn style(&self, row: u32, col: u16) -> u32 {

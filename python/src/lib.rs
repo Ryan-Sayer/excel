@@ -134,11 +134,15 @@ fn shows(code: &str) -> Shows {
 /// format with only a date gives `date` (unless the cell also holds a time, which is kept), one with
 /// only a time gives `time`, anything else `datetime`.
 fn date_value<'py>(py: Python<'py>, serial: f64, date1904: bool, code: &str) -> R<Bound<'py, PyAny>> {
+    date_value_as(py, serial, date1904, shows(code))
+}
+
+fn date_value_as<'py>(py: Python<'py>, serial: f64, date1904: bool, format_shows: Shows) -> R<Bound<'py, PyAny>> {
     let d = excel::date::from_serial(serial, date1904);
     let whole = d.second.trunc();
     let micro = ((d.second - whole) * 1e6).round().min(999_999.0) as u32;
     let (h, m, s) = (d.hour as u8, d.minute as u8, whole as u8);
-    let kind = match shows(code) {
+    let kind = match format_shows {
         Shows::Date if serial.fract() == 0.0 => Shows::Date,
         Shows::Time if (0.0..1.0).contains(&serial) => Shows::Time,
         _ => Shows::Both,
@@ -162,6 +166,54 @@ fn to_py<'py>(py: Python<'py>, v: Value<'_>, book: &excel::Workbook, style: u32)
         Value::Bool(b) => PyBool::new(py, b).to_owned().into_any(),
         Value::Error(e) => Bound::new(py, CellError { inner: e })?.into_any(),
     })
+}
+
+/// Turns many cells of one workbook into Python, remembering what repeats: what each style's number
+/// format shows (worked out once a style), and one Python string for each shared string, which every
+/// cell holding that text then shares (faster, and far less memory for repeated text).
+struct Convert<'py, 'b> {
+    py: Python<'py>,
+    book: &'b excel::Workbook,
+    shows: Vec<Option<Shows>>,
+    strings: Vec<Option<Bound<'py, PyString>>>,
+}
+
+impl<'py, 'b> Convert<'py, 'b> {
+    fn new(py: Python<'py>, book: &'b excel::Workbook) -> Self {
+        Convert { py, book, shows: Vec::new(), strings: Vec::new() }
+    }
+
+    fn shows_of(&mut self, style: u32) -> Shows {
+        let i = style as usize;
+        if i >= self.shows.len() {
+            self.shows.resize(i + 1, None);
+        }
+        *self.shows[i].get_or_insert_with(|| shows(self.book.number_format(style)))
+    }
+
+    fn value(&mut self, v: Value<'_>, style: u32, string_id: Option<u32>) -> R<Bound<'py, PyAny>> {
+        let py = self.py;
+        Ok(match v {
+            Value::Empty => py.None().into_bound(py),
+            Value::Number(n) => PyFloat::new(py, n).into_any(),
+            Value::Date(n) => {
+                let format_shows = self.shows_of(style);
+                date_value_as(py, n, self.book.is_1904(), format_shows)?
+            }
+            Value::Text(s) => match string_id {
+                Some(id) => {
+                    let i = id as usize;
+                    if i >= self.strings.len() {
+                        self.strings.resize(i + 1, None);
+                    }
+                    self.strings[i].get_or_insert_with(|| PyString::new(py, s)).clone().into_any()
+                }
+                None => PyString::new(py, s).into_any(),
+            },
+            Value::Bool(b) => PyBool::new(py, b).to_owned().into_any(),
+            Value::Error(e) => Bound::new(py, CellError { inner: e })?.into_any(),
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -439,8 +491,10 @@ impl Workbook {
         if bottom < top || right < left {
             return Ok(out);
         }
+        let mut convert = Convert::new(py, book);
+        let mut values: Vec<Bound<'py, PyAny>> = Vec::with_capacity(usize::from(right - left) + 1);
+        let mut rows: Vec<Bound<'py, PyList>> = Vec::with_capacity((bottom - top) as usize + 1);
         for r in top..=bottom {
-            let row = PyList::empty(py);
             for c in left..=right {
                 let value = match formulas.then(|| range.formula(r, c)).flatten() {
                     Some(f) => {
@@ -448,13 +502,13 @@ impl Workbook {
                         let text = if shown.starts_with('=') { shown } else { format!("={shown}") };
                         PyString::new(py, &text).into_any()
                     }
-                    None => to_py(py, range.get(r, c), book, range.style(r, c))?,
+                    None => convert.value(range.get(r, c), range.style(r, c), range.string_id(r, c))?,
                 };
-                row.append(value)?;
+                values.push(value);
             }
-            out.append(row)?;
+            rows.push(PyList::new(py, values.drain(..))?);
         }
-        Ok(out)
+        PyList::new(py, rows)
     }
 
     /// Reads a sheet row by row without holding it all in memory. Each row is a list of values from
@@ -464,7 +518,7 @@ impl Workbook {
     fn iter_rows(&self, sheet: Option<&Bound<'_, PyAny>>) -> R<RowIter> {
         let name = sheet_name(&self.inner, sheet)?;
         let rows = RowsCell::try_new(Arc::clone(&self.inner), |book| book.rows(&name)).py_err()?;
-        Ok(RowIter { state: Mutex::new(IterState { rows, next: 0, pending: None, done: false }) })
+        Ok(RowIter { state: Mutex::new(IterState { rows, next: 0, pending: None, done: false, shows: Vec::new() }) })
     }
 
     /// The tables (Insert › Table) in the workbook, as dicts: `name`, `sheet`, `area` (such as
@@ -492,15 +546,15 @@ impl Workbook {
         let book = &*self.inner;
         let (table, range) = py.detach(|| book.table_range(name)).py_err()?;
         let a = table.area;
-        let out = PyList::empty(py);
+        let mut convert = Convert::new(py, book);
+        let mut rows = Vec::with_capacity(a.height() as usize);
         for r in a.first_row..=a.last_row {
-            let row = PyList::empty(py);
-            for c in a.first_col..=a.last_col {
-                row.append(to_py(py, range.get(r, c), book, range.style(r, c))?)?;
-            }
-            out.append(row)?;
+            let values: Vec<Bound<'py, PyAny>> = (a.first_col..=a.last_col)
+                .map(|c| convert.value(range.get(r, c), range.style(r, c), range.string_id(r, c)))
+                .collect::<R<_>>()?;
+            rows.push(PyList::new(py, values)?);
         }
-        Ok(out)
+        PyList::new(py, rows)
     }
 
     /// A sheet as an Arrow table, built in Rust: give it to `polars.DataFrame()`, `pyarrow.table()`
@@ -545,6 +599,8 @@ struct IterState {
     /// A row read ahead of a gap: its index and values.
     pending: Option<(u32, Py<PyList>)>,
     done: bool,
+    /// What each style's number format shows, worked out once.
+    shows: Vec<Option<Shows>>,
 }
 
 /// Rows of a sheet, one at a time. Made by `Workbook.iter_rows()`.
@@ -562,21 +618,30 @@ impl RowIter {
     fn __next__(&self, py: Python<'_>) -> R<Option<Py<PyList>>> {
         let mut st = self.state.lock().map_err(|_| ExcelError::new_err("the row reader broke in another thread"))?;
         if st.pending.is_none() && !st.done {
-            let read: R<Option<(u32, Py<PyList>)>> = st.rows.with_dependent_mut(|book, rows| {
+            let IterState { rows: cell, shows: cache, .. } = &mut *st;
+            let read: R<Option<(u32, Py<PyList>)>> = cell.with_dependent_mut(|book, rows| {
                 let Some(row) = rows.next_row().py_err()? else {
                     return Ok(None);
                 };
-                let list = PyList::empty(py);
-                let mut col = 0u16;
+                let mut values: Vec<Bound<'_, PyAny>> = Vec::new();
                 for cell in row.cells() {
-                    while col < cell.col {
-                        list.append(py.None())?;
-                        col += 1;
+                    while values.len() < usize::from(cell.col) {
+                        values.push(py.None().into_bound(py));
                     }
-                    list.append(to_py(py, cell.value, book, cell.style)?)?;
-                    col = cell.col.saturating_add(1);
+                    let value = match cell.value {
+                        Value::Date(n) => {
+                            let i = cell.style as usize;
+                            if i >= cache.len() {
+                                cache.resize(i + 1, None);
+                            }
+                            let format_shows = *cache[i].get_or_insert_with(|| shows(book.number_format(cell.style)));
+                            date_value_as(py, n, book.is_1904(), format_shows)?
+                        }
+                        other => to_py(py, other, book, cell.style)?,
+                    };
+                    values.push(value);
                 }
-                Ok(Some((row.index, list.unbind())))
+                Ok(Some((row.index, PyList::new(py, values)?.unbind())))
             });
             match read? {
                 Some(p) => st.pending = Some(p),
