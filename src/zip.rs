@@ -348,9 +348,13 @@ fn pack_all(parts: &[&NewPart], level: u32) -> Vec<Packed> {
     packed
 }
 
-/// The DOS date and time ZIP stores, for now (UTC).
-fn dos_now() -> (u16, u16) {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+/// Seconds since 1970 (UTC), now.
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// The DOS date and time ZIP stores for a moment (UTC).
+fn dos_at(secs: u64) -> (u16, u16) {
     let (y, m, d) = crate::date::civil_from_days((secs / 86_400) as i64);
     let rem = secs % 86_400;
     let time = ((rem / 3600) << 11 | (rem % 3600 / 60) << 5 | ((rem % 60) / 2)) as u16;
@@ -358,8 +362,9 @@ fn dos_now() -> (u16, u16) {
     (time, date)
 }
 
-/// Writes a package: new parts compressed in parallel, copied parts byte for byte.
-pub(crate) fn write_package(items: Vec<Item<'_>>, level: u32) -> Result<Vec<u8>> {
+/// Writes a package: new parts compressed in parallel, copied parts byte for byte. New parts are
+/// dated `at` (seconds since 1970, UTC), or now.
+pub(crate) fn write_package(items: Vec<Item<'_>>, level: u32, at: Option<u64>) -> Result<Vec<u8>> {
     let new_parts: Vec<&NewPart> = items
         .iter()
         .filter_map(|i| match i {
@@ -371,7 +376,7 @@ pub(crate) fn write_package(items: Vec<Item<'_>>, level: u32) -> Result<Vec<u8>>
     let total: usize = new_parts.iter().map(|p| p.chunks.iter().map(Vec::len).sum::<usize>() / 4).sum();
     let mut out: Vec<u8> = Vec::with_capacity(total + 4096);
     let mut central: Vec<u8> = Vec::new();
-    let (now_time, now_date) = dos_now();
+    let (now_time, now_date) = dos_at(at.unwrap_or_else(unix_now));
     let mut count: u64 = 0;
     for item in &items {
         let (name, method, flags, crc, size, data, time, date): (&str, u16, u16, u32, u64, &[u8], u16, u16);
@@ -462,6 +467,7 @@ mod tests {
                 Item::New(NewPart::whole("empty", Vec::new())),
             ],
             6,
+            None,
         )
         .unwrap();
         let archive = Archive::new(bytes).unwrap();
@@ -476,7 +482,7 @@ mod tests {
         assert_eq!(archive.entry("big.xml").unwrap().crc, crc.finalize());
 
         // Copying keeps the bytes exactly.
-        let again = write_package(archive.entries().iter().map(|e| Item::Copy(&archive, e)).collect(), 6).unwrap();
+        let again = write_package(archive.entries().iter().map(|e| Item::Copy(&archive, e)).collect(), 6, None).unwrap();
         let copy = Archive::new(again).unwrap();
         assert_eq!(copy.read("big.xml").unwrap(), text);
         assert_eq!(copy.raw(copy.entry("big.xml").unwrap()).unwrap(), archive.raw(archive.entry("big.xml").unwrap()).unwrap());

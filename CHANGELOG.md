@@ -7,6 +7,19 @@ bumps the minor number).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-10
+
+### Added
+
+- **Borders one edge at a time:** `Format::border_top`, `border_left` and `border_right`, beside
+  `border_bottom`. A one-edge border wins over `border` on its edge. Written to `.xlsx`, `.xls` and `.ods`.
+- **Printing:** `Worksheet::set_landscape`, `set_portrait`, `set_paper` (`Paper::A4`, `Letter`, …),
+  `fit_to_pages`, `set_margins`, `center_horizontally`, `center_vertically`, `set_header` and
+  `set_footer` (Excel's `&P`/`&N` codes).
+- **`Worksheet::protect`**: locks a sheet against typing, with no password; filters and sorting still work.
+- **`Workbook::set_made_at`**: the moment the file says it was made, so writing the same workbook twice
+  gives the same bytes.
+
 ## [0.3.0] - 2026-12-05
 
 ### Added

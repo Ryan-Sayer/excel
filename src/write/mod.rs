@@ -43,6 +43,7 @@ mod drawing;
 mod features;
 mod format;
 mod image;
+mod page;
 mod sheet;
 
 use std::collections::HashMap;
@@ -52,6 +53,7 @@ pub use chart::{Chart, ChartKind, Grouping, Legend, Series};
 pub use features::{Hyperlink, Note};
 pub use format::{Align, BorderStyle, Color, Format, FormatId, VAlign};
 pub use image::{Image, ImageFormat};
+pub use page::Paper;
 pub(crate) use sheet::{Cached, CellRec, Data};
 pub use sheet::{CellValue, DataValidation, Rule, Table, TableColumn, Worksheet};
 
@@ -101,6 +103,8 @@ pub struct Workbook {
     level: u32,
     share_formulas: bool,
     written: bool,
+    /// When the file says it was made (seconds since 1970, UTC); `None` is now.
+    made_at: Option<u64>,
 }
 
 impl Default for Workbook {
@@ -133,6 +137,7 @@ impl Workbook {
             level: 6,
             share_formulas: true,
             written: false,
+            made_at: None,
         }
     }
 
@@ -239,6 +244,44 @@ impl Workbook {
     pub fn set_company(&mut self, company: &str) -> &mut Self {
         self.company = Some(company.to_string());
         self
+    }
+
+    /// The moment the file says it was made and last changed (UTC), instead of now: the document
+    /// properties and the date on every part of the package. With it, writing the same workbook twice
+    /// gives the same bytes, so a program that rewrites a report can tell whether anything changed and a
+    /// sync client has nothing to upload. Dates before 1980 are stored as 1980 inside the package, as
+    /// ZIP cannot hold earlier ones.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a date or time that does not exist, or a year before 1970.
+    ///
+    /// ```
+    /// let make = || -> excel::Result<Vec<u8>> {
+    ///     let mut book = excel::write::Workbook::new();
+    ///     book.add_sheet("S")?;
+    ///     book.set_made_at(2026, 12, 1, 0, 0, 0)?;
+    ///     book.to_bytes()
+    /// };
+    /// assert_eq!(make()?, make()?);
+    /// assert!(excel::write::Workbook::new().set_made_at(2026, 2, 30, 0, 0, 0).is_err());
+    /// # Ok::<(), excel::Error>(())
+    /// ```
+    pub fn set_made_at(&mut self, year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> Result<&mut Self> {
+        let days = crate::date::days_from_civil(i64::from(year), month, day);
+        let valid = year >= 1970
+            && (1..=12).contains(&month)
+            && crate::date::civil_from_days(days) == (i64::from(year), month, day)
+            && hour < 24
+            && minute < 60
+            && second < 60;
+        if !valid {
+            return Err(Error::Invalid(format!(
+                "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} is not a moment a workbook can be dated"
+            )));
+        }
+        self.made_at = Some(days as u64 * 86_400 + u64::from(hour) * 3600 + u64::from(minute) * 60 + u64::from(second));
+        Ok(self)
     }
 
     /// Compression level 1 (fastest) to 9 (smallest); anything outside is brought into line. The
@@ -696,7 +739,7 @@ impl Workbook {
         }
         ct.push_str("</Types>");
 
-        let now = now_w3c();
+        let now = w3c(self.made_at.unwrap_or_else(crate::zip::unix_now));
         let core = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:dcmitype=\"http://purl.org/dc/dcmitype/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">{}<dc:creator>{}</dc:creator><cp:lastModifiedBy>{}</cp:lastModifiedBy><dcterms:created xsi:type=\"dcterms:W3CDTF\">{now}</dcterms:created><dcterms:modified xsi:type=\"dcterms:W3CDTF\">{now}</dcterms:modified></cp:coreProperties>",
             self.title.as_ref().map(|t| format!("<dc:title>{}</dc:title>", escape(t))).unwrap_or_default(),
@@ -729,7 +772,7 @@ impl Workbook {
         }
         items.extend(parts.into_iter().map(Item::New));
         items.extend(media.parts().map(Item::New));
-        write_package(items, self.level)
+        write_package(items, self.level, self.made_at)
     }
 }
 
@@ -780,8 +823,7 @@ fn table_header_name(header: &str) -> String {
     crate::escape::escape_strict(header)
 }
 
-fn now_w3c() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+fn w3c(secs: u64) -> String {
     let (y, m, d) = crate::date::civil_from_days((secs / 86_400) as i64);
     let rem = secs % 86_400;
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)

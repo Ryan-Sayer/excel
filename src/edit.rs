@@ -641,7 +641,7 @@ impl Editor {
                 None => items.push(Item::Copy(&self.archive, entry)),
             }
         }
-        write_package(items, 6)
+        write_package(items, 6, None)
     }
 }
 
