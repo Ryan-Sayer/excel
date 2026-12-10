@@ -146,6 +146,7 @@ s.write(2, 0, excel::write::CellValue::Date(excel::date::serial(2026, 11, 1)), S
 | [`indent(level)`](crate::write::Format::indent) | Indent text by that many steps. |
 | [`border(style, color)`](crate::write::Format::border) | The same border on all four sides. |
 | [`border_bottom(style, color)`](crate::write::Format::border_bottom) | A border on the bottom edge. |
+| [`border_top`](crate::write::Format::border_top), [`border_left`](crate::write::Format::border_left), [`border_right`](crate::write::Format::border_right) | A border on that edge alone, such as the outer line of a boxed table. A one-edge border wins over `border` on its edge. |
 
 [`BorderStyle`](crate::write::BorderStyle) is `Thin`, `Medium`, `Thick`, `Dashed`, `Dotted`, `Double` or
 `Hair`. A border colour of `None` is automatic (black).
@@ -743,6 +744,35 @@ let lookups = book.add_sheet("Lookups")?;
 book.sheet(lookups).hide();
 # Ok::<(), excel::Error>(())
 ```
+
+## Printing and protecting
+
+A sheet carries Excel's Page Layout settings and a header and footer:
+
+```rust
+use excel::write::{Paper, Workbook};
+
+let mut book = Workbook::new();
+let id = book.add_sheet("Payroll")?;
+let sheet = book.sheet(id);
+sheet.set_landscape().set_paper(Paper::A4).fit_to_pages(1, 0).set_margins(0.4, 0.4, 0.75, 0.75);
+sheet.center_horizontally().protect();
+sheet.set_footer("&L&8A Firm: payroll&R&8Page &P of &N")?;
+# Ok::<(), excel::Error>(())
+```
+
+`fit_to_pages(1, 0)` keeps every column on one page and lets the rows run on. Header and footer text
+uses Excel's codes (`&L`, `&C`, `&R` for the parts, `&P` page, `&N` pages, `&A` sheet name, `&8` font
+size, `&&` a literal `&`), at most 255 characters.
+[`protect`](crate::write::Worksheet::protect) locks the sheet against typing with no password; filtering
+and sorting still work, and anyone can unprotect it. These are written to `.xlsx` only.
+
+### The same bytes every time
+
+A workbook says when it was made, so writing the same cells twice gives different files.
+[`Workbook::set_made_at`](crate::write::Workbook::set_made_at) fixes that moment: a program that
+rewrites a report on a timer can compare the new bytes with the file on disk and leave it alone when
+nothing changed.
 
 ## Compression
 

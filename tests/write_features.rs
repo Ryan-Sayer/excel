@@ -269,3 +269,69 @@ fn rich_text_is_stored_in_runs_and_reads_back_as_plain_text() {
     let first = rows.next_row().unwrap().unwrap();
     assert_eq!(first.get(0), Value::Text("Total: R 1,200"));
 }
+
+#[test]
+fn borders_one_side_at_a_time() {
+    use excel::write::{BorderStyle, Color};
+    let mut book = Writer::new();
+    let boxed = book.add_format(
+        Format::new()
+            .border(BorderStyle::Thin, Some(Color::hex("#C9CDD2")))
+            .border_left(BorderStyle::Medium, Some(Color::hex("#7D1A22")))
+            .border_top(BorderStyle::Medium, Some(Color::hex("#7D1A22")))
+            .border_bottom(BorderStyle::Double, None),
+    );
+    let id = book.add_sheet("S").unwrap();
+    book.sheet(id).write(0, 0, "Total", Some(boxed)).unwrap();
+    let bytes = book.to_bytes().unwrap();
+    let styles = parts(&bytes).into_iter().find(|(n, _)| n == "xl/styles.xml").unwrap().1;
+    assert!(styles.contains(
+        "<border><left style=\"medium\"><color rgb=\"FF7D1A22\"/></left><right style=\"thin\"><color rgb=\"FFC9CDD2\"/></right>\
+         <top style=\"medium\"><color rgb=\"FF7D1A22\"/></top><bottom style=\"double\"><color auto=\"1\"/></bottom><diagonal/></border>"
+    ));
+    // And as an .xls and an .ods, which keep each edge too.
+    let mut book = Writer::new();
+    let f = book.add_format(Format::new().border_right(BorderStyle::Thick, None));
+    let id = book.add_sheet("S").unwrap();
+    book.sheet(id).write(0, 0, 1, Some(f)).unwrap();
+    let ods = book.to_bytes_as(excel::FileFormat::Ods).unwrap();
+    assert!(parts(&ods).iter().any(|(_, text)| text.contains("fo:border-right=\"2.25pt solid")));
+}
+
+#[test]
+fn page_setup_protection_and_a_fixed_date() {
+    use excel::write::Paper;
+    let make = || {
+        let mut book = Writer::new();
+        let id = book.add_sheet("Payroll").unwrap();
+        let sheet = book.sheet(id);
+        sheet.write(0, 0, "Person", None).unwrap();
+        sheet
+            .set_landscape()
+            .set_paper(Paper::A4)
+            .fit_to_pages(1, 0)
+            .set_margins(0.4, 0.4, 0.75, 0.75)
+            .center_horizontally()
+            .protect()
+            .set_tab_color(excel::write::Color::hex("#7D1A22"));
+        sheet.set_footer("&L&8A Firm & Co: payroll&R&8Page &P of &N").unwrap();
+        book.set_made_at(2026, 12, 1, 6, 30, 0).unwrap();
+        book.to_bytes().unwrap()
+    };
+    let bytes = make();
+    assert_eq!(bytes, make(), "a fixed date gives the same bytes");
+    let all = parts(&bytes);
+    let sheet = &all.iter().find(|(n, _)| n == "xl/worksheets/sheet1.xml").unwrap().1;
+    assert!(sheet.contains("<sheetPr><tabColor rgb=\"FF7D1A22\"/><pageSetUpPr fitToPage=\"1\"/></sheetPr>"));
+    assert!(sheet.contains("</sheetData><sheetProtection sheet=\"1\""));
+    assert!(sheet.contains("<printOptions horizontalCentered=\"1\"/><pageMargins left=\"0.4\""));
+    assert!(sheet.contains("<pageSetup paperSize=\"9\" fitToWidth=\"1\" fitToHeight=\"0\" orientation=\"landscape\"/>"));
+    assert!(sheet.contains("<oddFooter>&amp;L&amp;8A Firm &amp; Co: payroll&amp;R&amp;8Page &amp;P of &amp;N</oddFooter>"));
+    let core = &all.iter().find(|(n, _)| n == "docProps/core.xml").unwrap().1;
+    assert!(core.contains("2026-12-01T06:30:00Z"));
+    // Still reads.
+    assert!(Workbook::from_bytes(bytes).is_ok());
+    let mut book = Writer::new();
+    let id = book.add_sheet("S").unwrap();
+    assert!(book.sheet(id).set_footer(&"x".repeat(256)).is_err());
+}

@@ -197,29 +197,24 @@ impl<'a> Book<'a> {
         if let Some(fill) = f.fill {
             let _ = write!(cell, " fo:background-color=\"{}\"", color(fill));
         }
-        // Borders: the bottom edge may differ from the other three.
-        let all = f.border.map(|(s, c)| border(s, c));
-        let bottom = f.border_bottom.map(|(s, c)| border(s, c));
-        match (&all, &bottom) {
-            (Some((a, double)), None) => {
+        // Borders: one attribute when all four edges agree, else one per edge.
+        let edges = f.edges().map(|e| e.map(|(s, c)| border(s, c)));
+        if edges.iter().all(|e| e == &edges[0]) {
+            if let Some((a, double)) = &edges[0] {
                 let _ = write!(cell, " fo:border=\"{a}\"");
                 if *double {
                     cell.push_str(" style:border-line-width=\"0.0014in 0.0007in 0.0014in\"");
                 }
             }
-            (Some((a, _)), Some((b, bdouble))) => {
-                let _ = write!(cell, " fo:border-left=\"{a}\" fo:border-right=\"{a}\" fo:border-top=\"{a}\" fo:border-bottom=\"{b}\"");
-                if *bdouble {
-                    cell.push_str(" style:border-line-width-bottom=\"0.0014in 0.0007in 0.0014in\"");
+        } else {
+            for (edge, name) in edges.iter().zip(["left", "right", "top", "bottom"]) {
+                if let Some((a, double)) = edge {
+                    let _ = write!(cell, " fo:border-{name}=\"{a}\"");
+                    if *double {
+                        let _ = write!(cell, " style:border-line-width-{name}=\"0.0014in 0.0007in 0.0014in\"");
+                    }
                 }
             }
-            (None, Some((b, bdouble))) => {
-                let _ = write!(cell, " fo:border-bottom=\"{b}\"");
-                if *bdouble {
-                    cell.push_str(" style:border-line-width-bottom=\"0.0014in 0.0007in 0.0014in\"");
-                }
-            }
-            (None, None) => {}
         }
         if let Some(v) = f.valign {
             let _ = write!(

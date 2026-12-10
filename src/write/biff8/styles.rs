@@ -132,7 +132,7 @@ impl Built {
         for f in formats {
             colors.extend(f.font_color.iter().map(|c| c.0));
             colors.extend(f.fill.iter().map(|c| c.0));
-            for (_, c) in f.border.iter().chain(f.border_bottom.iter()) {
+            for (_, c) in f.edges().iter().flatten() {
                 colors.extend(c.iter().map(|c| c.0));
             }
         }
@@ -276,7 +276,7 @@ fn xf_bytes(f: &Format, font: u16, ifmt: u16, icv: &dyn Fn(Color) -> u16) -> Res
     }
     b[8] = f.indent;
     // Which attributes differ from the style, so the cell's own are used.
-    let has_border = f.border.is_some() || f.border_bottom.is_some();
+    let has_border = f.has_border();
     let aligned = f.align.is_some() || f.valign.is_some() || f.wrap || f.indent > 0;
     let used = u8::from(ifmt != 0) << 2
         | u8::from(font != 0) << 3
@@ -289,8 +289,7 @@ fn xf_bytes(f: &Format, font: u16, ifmt: u16, icv: &dyn Fn(Color) -> u16) -> Res
         Some((style, color)) => (border_code(style), color.map_or(BORDER_AUTO, icv)),
         None => (0, 0),
     };
-    let (left, right, top) = (side(f.border), side(f.border), side(f.border));
-    let bottom = side(f.border_bottom.or(f.border));
+    let [left, right, top, bottom] = f.edges().map(side);
     let styles = left.0 | right.0 << 4 | top.0 << 8 | bottom.0 << 12;
     b[10..12].copy_from_slice(&(styles as u16).to_le_bytes());
     let colors_lr = u32::from(left.1) | u32::from(right.1) << 7;

@@ -480,6 +480,8 @@ pub struct Worksheet {
     pub(crate) filter: Option<Area>,
     pub(crate) rich: Vec<Vec<super::features::Run>>,
     pub(crate) drawings: Vec<Placed>,
+    pub(crate) page: super::page::PageSetup,
+    pub(crate) protected: bool,
 }
 
 pub(crate) fn check(row: u32, col: u16) -> Result<()> {
@@ -513,6 +515,8 @@ impl Worksheet {
             filter: None,
             rich: Vec::new(),
             drawings: Vec::new(),
+            page: super::page::PageSetup::default(),
+            protected: false,
         }
     }
 
@@ -792,6 +796,14 @@ impl Worksheet {
     /// Hides the sheet's gridlines.
     pub fn hide_gridlines(&mut self) -> &mut Self {
         self.gridlines = false;
+        self
+    }
+
+    /// Protects the sheet (Review › Protect Sheet) with no password: cells cannot be typed over by
+    /// accident, while filtering and sorting still work. Anyone can unprotect it from the same menu, so
+    /// this stops slips, not people. Only `.xlsx` files carry it.
+    pub fn protect(&mut self) -> &mut Self {
+        self.protected = true;
         self
     }
 
@@ -1304,8 +1316,15 @@ fn render_cell(out: &mut Vec<u8>, p: &Prepared, results: &Interner, i: usize) {
 pub(crate) fn render_head(ws: &Worksheet, p: &Prepared, selected: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(2048);
     out.extend_from_slice(b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">");
-    if let Some(c) = ws.tab_color {
-        out.extend_from_slice(format!("<sheetPr><tabColor rgb=\"FF{:06X}\"/></sheetPr>", c.0).as_bytes());
+    if ws.tab_color.is_some() || ws.page.fits() {
+        out.extend_from_slice(b"<sheetPr>");
+        if let Some(c) = ws.tab_color {
+            out.extend_from_slice(format!("<tabColor rgb=\"FF{:06X}\"/>", c.0).as_bytes());
+        }
+        if ws.page.fits() {
+            out.extend_from_slice(b"<pageSetUpPr fitToPage=\"1\"/>");
+        }
+        out.extend_from_slice(b"</sheetPr>");
     }
     let dim = match (p.cells.first(), p.cells.last()) {
         (Some(_), Some(last)) => {
@@ -1380,6 +1399,10 @@ fn sqref(areas: &[Area]) -> String {
 pub(crate) fn render_tail(ws: &Worksheet, p: &Prepared) -> Vec<u8> {
     let mut out = Vec::with_capacity(1024);
     out.extend_from_slice(b"</sheetData>");
+    if ws.protected {
+        // Locked against typing, but filters and sorting still work, and nothing asks for a password.
+        out.extend_from_slice(b"<sheetProtection sheet=\"1\" objects=\"1\" scenarios=\"1\" autoFilter=\"0\" sort=\"0\"/>");
+    }
     if let Some(area) = &ws.filter {
         out.extend_from_slice(format!("<autoFilter ref=\"{}\"/>", area.name()).as_bytes());
     }
@@ -1469,7 +1492,7 @@ pub(crate) fn render_tail(ws: &Worksheet, p: &Prepared) -> Vec<u8> {
         out.extend_from_slice(b"</dataValidations>");
     }
     super::features::render_hyperlinks(&mut out, &ws.links, &p.link_rids);
-    out.extend_from_slice(b"<pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/>");
+    ws.page.render(&mut out);
     if let Some(id) = &p.drawing_rel {
         out.extend_from_slice(format!("<drawing r:id=\"{id}\"/>").as_bytes());
     }

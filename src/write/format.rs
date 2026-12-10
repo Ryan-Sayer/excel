@@ -69,7 +69,7 @@ pub enum VAlign {
     Bottom,
 }
 
-/// Border line styles, for [`Format::border`] and [`Format::border_bottom`].
+/// Border line styles, for [`Format::border`] and the one-side methods such as [`Format::border_bottom`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BorderStyle {
     /// A thin continuous line.
@@ -145,7 +145,13 @@ pub struct Format {
     pub(crate) indent: u8,
     pub(crate) border: Option<(BorderStyle, Option<Color>)>,
     pub(crate) border_bottom: Option<(BorderStyle, Option<Color>)>,
+    pub(crate) border_left: Option<(BorderStyle, Option<Color>)>,
+    pub(crate) border_right: Option<(BorderStyle, Option<Color>)>,
+    pub(crate) border_top: Option<(BorderStyle, Option<Color>)>,
 }
+
+/// One edge of a cell's border: its line style and colour (`None` is automatic).
+pub(crate) type Edge = Option<(BorderStyle, Option<Color>)>;
 
 impl Format {
     /// The default look (Calibri 11, General, no fill or border). The same as `Format::default()`.
@@ -237,6 +243,39 @@ impl Format {
         self.border_bottom = Some((style, color));
         self
     }
+    /// A border on the top edge, such as a heavier rule above a total. Like
+    /// [`border_bottom`](Format::border_bottom), it takes the place of a [`border`](Format::border) on
+    /// that edge only.
+    pub fn border_top(mut self, style: BorderStyle, color: Option<Color>) -> Self {
+        self.border_top = Some((style, color));
+        self
+    }
+    /// A border on the left edge, such as the outer line of a boxed table.
+    pub fn border_left(mut self, style: BorderStyle, color: Option<Color>) -> Self {
+        self.border_left = Some((style, color));
+        self
+    }
+    /// A border on the right edge, such as the outer line of a boxed table.
+    pub fn border_right(mut self, style: BorderStyle, color: Option<Color>) -> Self {
+        self.border_right = Some((style, color));
+        self
+    }
+
+    /// The four edges as drawn: left, right, top, bottom. A one-side border wins over
+    /// [`border`](Format::border) on its own edge.
+    pub(crate) fn edges(&self) -> [Edge; 4] {
+        [
+            self.border_left.or(self.border),
+            self.border_right.or(self.border),
+            self.border_top.or(self.border),
+            self.border_bottom.or(self.border),
+        ]
+    }
+
+    /// Whether any edge has a border.
+    pub(crate) fn has_border(&self) -> bool {
+        self.edges().iter().any(Option::is_some)
+    }
 
     /// Lays `other` over this one and gives the result: anything `other` sets wins, and bold, italic,
     /// underline, strikeout and wrap stay on if either has them. Use it to build "money, but bold" from
@@ -266,6 +305,9 @@ impl Format {
             indent: other.indent.max(self.indent),
             border: other.border.or(self.border),
             border_bottom: other.border_bottom.or(self.border_bottom),
+            border_left: other.border_left.or(self.border_left),
+            border_right: other.border_right.or(self.border_right),
+            border_top: other.border_top.or(self.border_top),
         }
     }
 }
@@ -563,25 +605,20 @@ pub(crate) fn run_properties_xml(f: &Format) -> String {
 }
 
 fn border_xml(f: &Format) -> Option<Vec<u8>> {
-    if f.border.is_none() && f.border_bottom.is_none() {
+    if !f.has_border() {
         return None;
     }
-    let side = |name: &str, b: Option<(BorderStyle, Option<Color>)>| match b {
+    let side = |name: &str, b: Edge| match b {
         Some((style, color)) => match color {
             Some(c) => format!("<{name} style=\"{}\"><color rgb=\"{}\"/></{name}>", style.name(), c.argb()),
             None => format!("<{name} style=\"{}\"><color auto=\"1\"/></{name}>", style.name()),
         },
         None => format!("<{name}/>"),
     };
+    let [left, right, top, bottom] = f.edges();
     Some(
-        format!(
-            "<border>{}{}{}{}<diagonal/></border>",
-            side("left", f.border),
-            side("right", f.border),
-            side("top", f.border),
-            side("bottom", f.border_bottom.or(f.border))
-        )
-        .into_bytes(),
+        format!("<border>{}{}{}{}<diagonal/></border>", side("left", left), side("right", right), side("top", top), side("bottom", bottom))
+            .into_bytes(),
     )
 }
 
