@@ -98,8 +98,63 @@ is written as text; use `formula()` for formulas.
 and `border_color`. Colours are `"#RRGGBB"`.
 
 Sheets also have `add_table()` (an Excel table, with calculated columns), `merge()`,
-`dynamic_formula()`, `set_row_height()`, `set_zoom()`, `set_tab_color()`, `hide()` and
-`hide_gridlines()`.
+`dynamic_formula()`, `write_rich()` (several styles in one cell), `autofilter()`,
+`set_row_height()`, `set_column_format()`, `hide_row()`, `hide_columns()`, `set_zoom()`,
+`set_tab_color()`, `hide()` and `hide_gridlines()`.
+
+### Conditional formats and data validation
+
+```python
+red = w.add_format(fill="#FFC7CE", font_color="#9C0006")
+sheet.conditional_format("C2:C50", red, operator="<", value=0)          # > < >= <= == != between not_between
+sheet.conditional_format("A2:D50", red, formula='=$E2="Overdue"')       # written for the top-left cell
+
+sheet.data_validation("E2:E50", list=["Open", "Closed", "Overdue"])     # a dropdown
+sheet.data_validation("F2:F50", list="=Lists!$A$2:$A$9")                # choices from a range
+sheet.data_validation("B2:B50", whole=(">=", 1), error=("Quantity", "Use a whole number, 1 or more"))
+sheet.data_validation("D2:D50", date=("between", dt.date(2026, 1, 1), dt.date(2026, 12, 31)))
+sheet.data_validation("A2:A50", max_length=40, style="warning")
+```
+
+### Links, notes, pictures and charts
+
+```python
+sheet.hyperlink(0, 5, "https://example.com", text="Our site", tip="Opens the browser")
+sheet.hyperlink(1, 5, location="Rates!A1", text="See rates")
+sheet.note(1, 0, "Checked against the bank statement", author="Alex")
+sheet.insert_image(0, 7, "logo.png", scale=(0.5, 0.5))   # PNG, JPEG or GIF; a path or bytes
+
+sheet.insert_chart(5, 7, "column", [
+    {"values": "C2:C13", "categories": "A2:A13", "name": "Sales", "color": "#1F4E79"},
+    {"values": "D2:D13", "name": "Target"},
+], title="Sales by month", legend="bottom")
+```
+
+Chart kinds are `column`, `bar`, `line`, `pie`, `doughnut`, `scatter` and `area`, with
+`grouping="stacked"` or `"percent_stacked"` for the first, second, third and last.
+
+## Editing a workbook in place
+
+`edit()` opens an `.xlsx` or `.xlsm` file to change, keeping everything you don't touch exactly as
+it was: formats, charts, pivot tables, macros, other sheets. Add rows to the bottom of a table, or
+set single cells:
+
+```python
+book = excel_rs.edit("ledger.xlsx")                      # password= for an encrypted one
+book.append("Ledger", {"Date": dt.date(2026, 12, 1), "Client": "Example Traders", "Amount": 120.0})
+book.append_rows("Ledger", more_rows)                    # a list of dicts
+book.set_cell("Summary", 0, 1, "Checked")
+book.set_at("Summary", "B2", excel_rs.Formula("=SUM(Ledger[Amount])"))
+book.save("ledger.xlsx")                                 # safe to save over the original
+```
+
+Column headings match ignoring case. A column you leave out gets the table's calculated formula
+for that column, or stays empty, and new cells take the style of the row above. The table, and the
+conditional formats and validations that covered it, grow to take the new rows in. A plain `str`
+is always text; wrap formulas in `excel_rs.Formula`.
+
+A workbook opened with a password is locked with the same password when saved;
+`book.remove_password()` saves it unlocked and `save(path, password="new")` sets a new one.
 
 ## pandas and polars
 
@@ -120,12 +175,6 @@ excel_rs.write_frame(sales, w, "Sales")
 excel_rs.write_frame(stock, w, "Stock")
 w.save("report.xlsx", password="secret")
 ```
-
-## Not yet in Python
-
-The Rust crate does more than this package exposes so far: editing a workbook in place (append to a
-table, change cells, keep everything else untouched), conditional formats, data validation, images,
-charts, notes and hyperlinks. They'll come to Python next.
 
 ## Licence
 

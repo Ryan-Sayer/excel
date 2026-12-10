@@ -1093,8 +1093,614 @@ impl Worksheet {
         Ok(())
     }
 
+    /// Sets the format of whole columns, `col` to `last`: cells written later without a format show it.
+    #[pyo3(signature = (col, format, last = None))]
+    fn set_column_format(&self, py: Python<'_>, col: u16, format: &Bound<'_, Format>, last: Option<u16>) -> R<()> {
+        let mut w = self.writer.borrow_mut(py);
+        let f = w.format_id(Some(format))?.expect("a format was given");
+        w.book.sheet(self.id).set_column_format(col, last.unwrap_or(col), f);
+        Ok(())
+    }
+
+    /// Hides column `col`, or columns `col` to `last`.
+    #[pyo3(signature = (col, last = None))]
+    fn hide_columns(&self, py: Python<'_>, col: u16, last: Option<u16>) {
+        self.writer.borrow_mut(py).book.sheet(self.id).hide_columns(col, last.unwrap_or(col));
+    }
+
+    /// Hides a row.
+    fn hide_row(&self, py: Python<'_>, row: u32) {
+        self.writer.borrow_mut(py).book.sheet(self.id).hide_row(row);
+    }
+
+    /// Puts filter buttons on the header row of an area such as `"A1:D20"` (for data that is not a table).
+    fn autofilter(&self, py: Python<'_>, area: &str) -> R<()> {
+        let a = Area::parse(area).py_err()?;
+        self.writer.borrow_mut(py).book.sheet(self.id).autofilter(a);
+        Ok(())
+    }
+
+    /// Writes text in several styles in one cell. `runs` is a list of pieces, each a `str` (in the
+    /// default font) or a `(str, Format)` pair; only the font parts of a format apply to a piece.
+    #[pyo3(signature = (row, col, runs, format = None))]
+    fn write_rich(&self, py: Python<'_>, row: u32, col: u16, runs: &Bound<'_, PyAny>, format: Option<&Bound<'_, Format>>) -> R<()> {
+        let mut w = self.writer.borrow_mut(py);
+        w.check_open()?;
+        let cell_format = w.format_id(format)?;
+        let mut pieces: Vec<(String, Option<write::Format>)> = Vec::new();
+        for run in runs.try_iter()? {
+            let run = run?;
+            if let Ok(text) = run.extract::<String>() {
+                pieces.push((text, None));
+            } else {
+                let (text, f): (String, Bound<'_, Format>) =
+                    run.extract().map_err(|_| PyTypeError::new_err("a rich-text piece is a str or a (str, Format) pair"))?;
+                let id = w.format_id(Some(&f))?.expect("a format was given");
+                pieces.push((text, Some(w.book.format(id).clone())));
+            }
+        }
+        let runs: Vec<(&str, Option<&write::Format>)> = pieces.iter().map(|(t, f)| (t.as_str(), f.as_ref())).collect();
+        w.book.sheet(self.id).write_rich(row, col, &runs, cell_format).py_err()?;
+        Ok(())
+    }
+
+    /// Makes a cell a link. Give `url` for a web page, `mailto:` address or file, or `location` for a
+    /// place in this workbook such as `"Rates!A1"`. `text` is what the cell shows (the address if not
+    /// given) and `tip` the text shown when the pointer rests on it.
+    #[pyo3(signature = (row, col, url = None, *, location = None, text = None, tip = None, format = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn hyperlink(
+        &self,
+        py: Python<'_>,
+        row: u32,
+        col: u16,
+        url: Option<&str>,
+        location: Option<&str>,
+        text: Option<&str>,
+        tip: Option<&str>,
+        format: Option<&Bound<'_, Format>>,
+    ) -> R<()> {
+        let mut link = match (url, location) {
+            (Some(u), None) => write::Hyperlink::url(u),
+            (None, Some(l)) => write::Hyperlink::internal(l),
+            _ => return Err(PyValueError::new_err("give either url or location")),
+        };
+        if let Some(t) = text {
+            link = link.text(t);
+        }
+        if let Some(t) = tip {
+            link = link.tip(t);
+        }
+        let mut w = self.writer.borrow_mut(py);
+        w.check_open()?;
+        let f = w.format_id(format)?;
+        w.book.sheet(self.id).hyperlink(row, col, link, f).py_err()?;
+        Ok(())
+    }
+
+    /// Adds a note to a cell (the yellow box Excel shows when the pointer rests on it). `width` and
+    /// `height` are the box's size in pixels.
+    #[pyo3(signature = (row, col, text, *, author = None, width = None, height = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn note(&self, py: Python<'_>, row: u32, col: u16, text: &str, author: Option<&str>, width: Option<u32>, height: Option<u32>) -> R<()> {
+        let mut note = write::Note::new(text);
+        if let Some(a) = author {
+            note = note.author(a);
+        }
+        if width.is_some() || height.is_some() {
+            note = note.size(width.unwrap_or(144), height.unwrap_or(79));
+        }
+        let mut w = self.writer.borrow_mut(py);
+        w.check_open()?;
+        w.book.sheet(self.id).note(row, col, note).py_err()?;
+        Ok(())
+    }
+
+    /// Formats cells that meet a condition. `area` is a range such as `"A2:A20"` (or several, as a
+    /// list or separated by spaces). Give either `formula`, true for the cells to format and written
+    /// for the top-left cell (`"=$C2<0"`), or `operator` and `value`: the operator is `>`, `<`, `>=`,
+    /// `<=`, `==`, `!=`, `between` or `not_between` (the last two take `value2` too).
+    #[pyo3(signature = (area, format, *, formula = None, operator = None, value = None, value2 = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn conditional_format(
+        &self,
+        py: Python<'_>,
+        area: &Bound<'_, PyAny>,
+        format: &Bound<'_, Format>,
+        formula: Option<&str>,
+        operator: Option<&str>,
+        value: Option<&Bound<'_, PyAny>>,
+        value2: Option<&Bound<'_, PyAny>>,
+    ) -> R<()> {
+        let areas = areas_of(area)?;
+        let rule = match (formula, operator) {
+            (Some(f), None) => write::Rule::Expression(f.to_string()),
+            (None, Some(op)) => {
+                let op = operator_name(op)?;
+                let value = value.ok_or_else(|| PyValueError::new_err("an operator needs a value"))?;
+                let two = matches!(op, "between" | "notBetween");
+                match (two, value2) {
+                    (true, None) => return Err(PyValueError::new_err("between and not_between need value2")),
+                    (false, Some(_)) => return Err(PyValueError::new_err("only between and not_between take value2")),
+                    _ => {}
+                }
+                write::Rule::CellIs(op, rule_value(value)?, value2.map(rule_value).transpose()?)
+            }
+            _ => return Err(PyValueError::new_err("give either formula or operator")),
+        };
+        let mut w = self.writer.borrow_mut(py);
+        w.check_open()?;
+        let id = w.format_id(Some(format))?.expect("a format was given");
+        let style = w.book.format(id).clone();
+        w.book.sheet(self.id).conditional_format(&areas, rule, style);
+        Ok(())
+    }
+
+    /// Limits what may be typed in an area (Data › Data Validation). Give one of:
+    ///
+    /// - `list`: a dropdown, either a list of choices or a source such as `"=Lists!$A$2:$A$9"`;
+    /// - `whole` or `decimal`: `(operator, number)`, such as `(">=", 1)`;
+    /// - `date`: `(operator, date)` or `("between", first, last)`;
+    /// - `max_length`: the most characters allowed;
+    /// - `formula`: a formula that must be true, such as `"=ISNUMBER(A2)"`.
+    ///
+    /// `style` is `"stop"` (refuse, the default), `"warning"` or `"information"`. `input` and
+    /// `error` are `(title, message)` pairs shown when the cell is chosen and when a value is refused.
+    #[pyo3(signature = (area, *, list = None, whole = None, decimal = None, date = None, max_length = None, formula = None,
+        style = "stop", input = None, error = None, dropdown = true))]
+    #[allow(clippy::too_many_arguments)]
+    fn data_validation(
+        &self,
+        py: Python<'_>,
+        area: &str,
+        list: Option<&Bound<'_, PyAny>>,
+        whole: Option<&Bound<'_, PyAny>>,
+        decimal: Option<&Bound<'_, PyAny>>,
+        date: Option<&Bound<'_, PyAny>>,
+        max_length: Option<u32>,
+        formula: Option<&str>,
+        style: &str,
+        input: Option<(String, String)>,
+        error: Option<(String, String)>,
+        dropdown: bool,
+    ) -> R<()> {
+        let a = Area::parse(area).py_err()?;
+        let given = [list.is_some(), whole.is_some(), decimal.is_some(), date.is_some(), max_length.is_some(), formula.is_some()];
+        if given.iter().filter(|g| **g).count() != 1 {
+            return Err(PyValueError::new_err("give exactly one of list, whole, decimal, date, max_length or formula"));
+        }
+        let mut dv = if let Some(l) = list {
+            if let Ok(source) = l.extract::<String>() {
+                write::DataValidation::list_from(a, &source)
+            } else {
+                let choices: Vec<String> =
+                    l.extract().map_err(|_| PyTypeError::new_err("list is a list of choices or a source like \"=A1:A9\""))?;
+                let refs: Vec<&str> = choices.iter().map(String::as_str).collect();
+                write::DataValidation::list_of(a, &refs)
+            }
+        } else if let Some(t) = whole.or(decimal) {
+            let (op, n): (String, f64) = t.extract().map_err(|_| PyTypeError::new_err("whole and decimal take (operator, number)"))?;
+            let op = operator_name(&op)?;
+            if matches!(op, "between" | "notBetween") {
+                return Err(PyValueError::new_err("whole and decimal take one operator and one number"));
+            }
+            if whole.is_some() { write::DataValidation::whole(a, op, n) } else { write::DataValidation::decimal(a, op, n) }
+        } else if let Some(t) = date {
+            let parts: Vec<Bound<'_, PyAny>> = t.extract().map_err(|_| PyTypeError::new_err("date takes (operator, date)"))?;
+            let op: String = parts.first().ok_or_else(|| PyValueError::new_err("date takes (operator, date)"))?.extract()?;
+            let op = operator_name(&op)?;
+            let serial = |i: usize| -> R<f64> {
+                match parts.get(i).map(from_py).transpose()? {
+                    Some(Owned::Date(n, _)) => Ok(n),
+                    _ => Err(PyTypeError::new_err("date limits are datetime.date values")),
+                }
+            };
+            match (op, parts.len()) {
+                ("between", 3) => write::DataValidation::date_between(a, serial(1)?, serial(2)?),
+                ("between" | "notBetween", _) => return Err(PyValueError::new_err("date takes (\"between\", first, last)")),
+                (_, 2) => write::DataValidation::date(a, op, serial(1)?),
+                _ => return Err(PyValueError::new_err("date takes (operator, date)")),
+            }
+        } else if let Some(n) = max_length {
+            write::DataValidation::text_up_to(a, n)
+        } else {
+            write::DataValidation::custom(a, formula.expect("one was given"))
+        };
+        dv = match style {
+            "stop" => dv,
+            "warning" => dv.warning(),
+            "information" => dv.information(),
+            other => return Err(PyValueError::new_err(format!("unknown style {other:?}: use stop, warning or information"))),
+        };
+        if let Some((title, message)) = input {
+            dv = dv.input_message(&title, &message);
+        }
+        if let Some((title, message)) = error {
+            dv = dv.error_message(&title, &message);
+        }
+        if !dropdown {
+            dv = dv.without_dropdown();
+        }
+        let mut w = self.writer.borrow_mut(py);
+        w.check_open()?;
+        w.book.sheet(self.id).data_validation(dv);
+        Ok(())
+    }
+
+    /// Puts a picture (PNG, JPEG or GIF) on the sheet with its top-left corner at a cell. `image` is a
+    /// path or the file's bytes. `scale` is `(x, y)`, `size` the size in pixels `(width, height)`,
+    /// `offset` how far from the cell's corner in pixels.
+    #[pyo3(signature = (row, col, image, *, scale = None, size = None, offset = None, alt_text = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn insert_image(
+        &self,
+        py: Python<'_>,
+        row: u32,
+        col: u16,
+        image: &Bound<'_, PyAny>,
+        scale: Option<(f64, f64)>,
+        size: Option<(u32, u32)>,
+        offset: Option<(u32, u32)>,
+        alt_text: Option<&str>,
+    ) -> R<()> {
+        let mut img = if let Ok(b) = image.cast::<PyBytes>() {
+            write::Image::from_bytes(b.as_bytes().to_vec())
+        } else {
+            let path: PathBuf = image.extract().map_err(|_| PyTypeError::new_err("image is a path or bytes"))?;
+            write::Image::from_path(path)
+        }
+        .py_err()?;
+        if let Some((x, y)) = scale {
+            img = img.scale(x, y);
+        }
+        if let Some((wd, ht)) = size {
+            img = img.size(wd, ht);
+        }
+        if let Some((x, y)) = offset {
+            img = img.offset(x, y);
+        }
+        if let Some(t) = alt_text {
+            img = img.alt_text(t);
+        }
+        let mut w = self.writer.borrow_mut(py);
+        w.check_open()?;
+        w.book.sheet(self.id).insert_image(row, col, img);
+        Ok(())
+    }
+
+    /// Puts a chart on the sheet with its top-left corner at a cell. `kind` is column, bar, line, pie,
+    /// doughnut, scatter or area. Each series is a range of values such as `"B2:B13"`, or a dict with
+    /// `values` and optionally `name` (legend text), `name_from` (a cell holding it), `categories`
+    /// (the labels, or a scatter chart's x values) and `color`. Ranges without a sheet name refer to
+    /// this sheet. `grouping` is clustered, stacked or percent_stacked; `legend` is right, left, top,
+    /// bottom or none.
+    #[pyo3(signature = (row, col, kind, series, *, title = None, x_axis_title = None, y_axis_title = None, legend = None,
+        grouping = None, size = None, offset = None, alt_text = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn insert_chart(
+        &self,
+        py: Python<'_>,
+        row: u32,
+        col: u16,
+        kind: &str,
+        series: &Bound<'_, PyAny>,
+        title: Option<&str>,
+        x_axis_title: Option<&str>,
+        y_axis_title: Option<&str>,
+        legend: Option<&str>,
+        grouping: Option<&str>,
+        size: Option<(u32, u32)>,
+        offset: Option<(u32, u32)>,
+        alt_text: Option<&str>,
+    ) -> R<()> {
+        use write::{ChartKind, Grouping, Legend};
+        let kind = match kind {
+            "column" => ChartKind::Column,
+            "bar" => ChartKind::Bar,
+            "line" => ChartKind::Line,
+            "pie" => ChartKind::Pie,
+            "doughnut" => ChartKind::Doughnut,
+            "scatter" => ChartKind::Scatter,
+            "area" => ChartKind::Area,
+            other => return Err(PyValueError::new_err(format!("unknown chart kind {other:?}"))),
+        };
+        let mut chart = write::Chart::new(kind);
+        let series = if series.is_instance_of::<PyString>() || series.is_instance_of::<PyDict>() {
+            vec![series.clone()]
+        } else {
+            series.try_iter()?.collect::<R<Vec<_>>>()?
+        };
+        for s in series {
+            chart = chart.series(series_of(&s)?);
+        }
+        if let Some(t) = title {
+            chart = chart.title(t);
+        }
+        if let Some(t) = x_axis_title {
+            chart = chart.x_axis_title(t);
+        }
+        if let Some(t) = y_axis_title {
+            chart = chart.y_axis_title(t);
+        }
+        if let Some(l) = legend {
+            chart = chart.legend(match l {
+                "right" => Legend::Right,
+                "left" => Legend::Left,
+                "top" => Legend::Top,
+                "bottom" => Legend::Bottom,
+                "none" => Legend::None,
+                other => return Err(PyValueError::new_err(format!("unknown legend {other:?}"))),
+            });
+        }
+        if let Some(g) = grouping {
+            chart = chart.grouping(match g {
+                "clustered" => Grouping::Clustered,
+                "stacked" => Grouping::Stacked,
+                "percent_stacked" => Grouping::PercentStacked,
+                other => return Err(PyValueError::new_err(format!("unknown grouping {other:?}"))),
+            });
+        }
+        if let Some((wd, ht)) = size {
+            chart = chart.size(wd, ht);
+        }
+        if let Some((x, y)) = offset {
+            chart = chart.offset(x, y);
+        }
+        if let Some(t) = alt_text {
+            chart = chart.alt_text(t);
+        }
+        let mut w = self.writer.borrow_mut(py);
+        w.check_open()?;
+        w.book.sheet(self.id).insert_chart(row, col, chart).py_err()?;
+        Ok(())
+    }
+
     fn __repr__(&self) -> String {
         format!("<excel_rs.Worksheet {:?}>", self.name)
+    }
+}
+
+/// One area or several: a string (areas separated by spaces or commas) or a list of strings.
+fn areas_of(area: &Bound<'_, PyAny>) -> R<Vec<Area>> {
+    let texts: Vec<String> = if let Ok(s) = area.extract::<String>() {
+        s.split([' ', ',']).filter(|p| !p.is_empty()).map(String::from).collect()
+    } else {
+        area.extract().map_err(|_| PyTypeError::new_err("an area is a range such as \"A1:B9\", or a list of them"))?
+    };
+    if texts.is_empty() {
+        return Err(PyValueError::new_err("no area given"));
+    }
+    texts.iter().map(|t| Area::parse(t).py_err()).collect()
+}
+
+/// A comparison as Excel's file names it, from `>` or `greater_than` or `greaterThan`.
+fn operator_name(op: &str) -> R<&'static str> {
+    let key: String = op.chars().filter(|c| *c != '_' && *c != ' ').collect::<String>().to_ascii_lowercase();
+    Ok(match key.as_str() {
+        ">" | "greaterthan" | "gt" => "greaterThan",
+        "<" | "lessthan" | "lt" => "lessThan",
+        ">=" | "greaterthanorequal" | "ge" => "greaterThanOrEqual",
+        "<=" | "lessthanorequal" | "le" => "lessThanOrEqual",
+        "==" | "=" | "equal" | "eq" => "equal",
+        "!=" | "<>" | "notequal" | "ne" => "notEqual",
+        "between" => "between",
+        "notbetween" => "notBetween",
+        _ => return Err(PyValueError::new_err(format!("unknown operator {op:?}: use >, <, >=, <=, ==, !=, between or not_between"))),
+    })
+}
+
+/// A conditional-format value as formula text: numbers as they are, text quoted, `=...` as a formula.
+fn rule_value(v: &Bound<'_, PyAny>) -> R<String> {
+    if let Ok(s) = v.extract::<String>() {
+        return Ok(match s.strip_prefix('=') {
+            Some(f) => f.to_string(),
+            None => format!("\"{}\"", s.replace('"', "\"\"")),
+        });
+    }
+    match from_py(v)? {
+        Owned::Number(n) | Owned::Date(n, _) => Ok(n.to_string()),
+        Owned::Bool(b) => Ok(if b { "TRUE" } else { "FALSE" }.to_string()),
+        _ => Err(PyTypeError::new_err("a condition value is a number, date, bool, text or \"=formula\"")),
+    }
+}
+
+fn series_of(s: &Bound<'_, PyAny>) -> R<write::Series> {
+    if let Ok(values) = s.extract::<String>() {
+        return Ok(write::Series::new(&values));
+    }
+    let d = s.cast::<PyDict>().map_err(|_| PyTypeError::new_err("a series is a range such as \"B2:B9\" or a dict"))?;
+    let values: String = d.get_item("values")?.ok_or_else(|| PyValueError::new_err("a series dict needs \"values\""))?.extract()?;
+    let mut series = write::Series::new(&values);
+    if let Some(n) = d.get_item("name")? {
+        series = series.name(&n.extract::<String>()?);
+    }
+    if let Some(n) = d.get_item("name_from")? {
+        series = series.name_from(&n.extract::<String>()?);
+    }
+    if let Some(c) = d.get_item("categories")? {
+        series = series.categories(&c.extract::<String>()?);
+    }
+    if let Some(c) = d.get_item("color").ok().flatten().or(d.get_item("colour")?) {
+        series = series.colour(parse_color(&c.extract::<String>()?)?);
+    }
+    Ok(series)
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Editing
+
+/// A formula for `Editor.set_cell()` and `Editor.append()`, such as `Formula("=SUM(B2:B9)")`. (A plain
+/// `str` is always written as text, even when it starts with `=`.)
+#[pyclass(frozen, module = "excel_rs")]
+struct Formula {
+    text: String,
+}
+
+#[pymethods]
+impl Formula {
+    #[new]
+    fn new(text: &str) -> Self {
+        Formula { text: text.to_string() }
+    }
+
+    /// The formula as typed in Excel.
+    #[getter]
+    fn text(&self) -> &str {
+        &self.text
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Formula({:?})", self.text)
+    }
+}
+
+fn new_value(v: &Bound<'_, PyAny>) -> R<excel::NewValue> {
+    use excel::NewValue;
+    if let Ok(f) = v.cast::<Formula>() {
+        return Ok(NewValue::Formula(f.get().text.clone()));
+    }
+    Ok(match from_py(v)? {
+        Owned::Blank => NewValue::Blank,
+        Owned::Number(n) => NewValue::Number(n),
+        Owned::Text(s) => NewValue::Text(s),
+        Owned::Bool(b) => NewValue::Bool(b),
+        Owned::Date(n, _) => NewValue::Date(n),
+        Owned::Error(_) => return Err(PyTypeError::new_err("the editor cannot write error values")),
+    })
+}
+
+/// A workbook opened to change in place: append rows to tables and set cells, keeping everything
+/// else in the file exactly as it was (formats, charts, macros, pivot tables). Make one with
+/// `excel_rs.edit()`. Only `.xlsx` and `.xlsm` files can be edited.
+///
+/// Nothing changes until `save()`. A workbook opened with a password is locked with it again on
+/// saving, unless you call `remove_password()`.
+#[pyclass(module = "excel_rs")]
+struct Editor {
+    inner: excel::Editor,
+}
+
+/// Opens an `.xlsx` or `.xlsm` workbook for editing in place. `source` is a path, `bytes` or a binary
+/// file object; pass `password` for an encrypted workbook.
+#[pyfunction]
+#[pyo3(signature = (source, *, password = None))]
+fn edit(py: Python<'_>, source: &Bound<'_, PyAny>, password: Option<&str>) -> R<Editor> {
+    let bytes: Option<Vec<u8>> = if let Ok(b) = source.cast::<PyBytes>() {
+        Some(b.as_bytes().to_vec())
+    } else if source.hasattr("read")? {
+        Some(source.call_method0("read")?.extract()?)
+    } else {
+        None
+    };
+    let inner = match bytes {
+        Some(b) => py.detach(|| match password {
+            Some(p) => excel::Editor::from_bytes_with_password(b, p),
+            None => excel::Editor::from_bytes(b),
+        }),
+        None => {
+            let path: PathBuf =
+                source.extract().map_err(|_| PyTypeError::new_err("edit() takes a path, bytes, or a file opened in binary mode"))?;
+            py.detach(|| match password {
+                Some(p) => excel::Editor::open_with_password(&path, p),
+                None => excel::Editor::open(&path),
+            })
+        }
+    }
+    .py_err()?;
+    Ok(Editor { inner })
+}
+
+#[pymethods]
+impl Editor {
+    /// The tables as they were when the file was opened: dicts with `name`, `sheet`, `area` and `columns`.
+    fn tables<'py>(&self, py: Python<'py>) -> R<Vec<Bound<'py, PyDict>>> {
+        self.inner
+            .tables()
+            .py_err()?
+            .iter()
+            .map(|t| {
+                let d = PyDict::new(py);
+                d.set_item("name", &t.name)?;
+                d.set_item("sheet", &t.sheet)?;
+                d.set_item("area", area_text(t.area))?;
+                d.set_item("columns", t.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>())?;
+                Ok(d)
+            })
+            .collect()
+    }
+
+    /// Adds a row to the bottom of a table. `row` maps column headings (any case) to values; columns
+    /// left out take the column's calculated formula, or stay empty. New cells take the style of the
+    /// row above, and the table, its conditional formats and validations grow to take the row in.
+    fn append(&mut self, table: &str, row: &Bound<'_, PyDict>) -> R<()> {
+        let mut add = excel::TableAppend::new();
+        for (k, v) in row.iter() {
+            let column: String = k.extract().map_err(|_| PyTypeError::new_err("column headings are str"))?;
+            add = add.set(&column, new_value(&v)?);
+        }
+        self.inner.append(table, add).py_err()?;
+        Ok(())
+    }
+
+    /// Adds several rows to a table, in order: an iterable of dicts as for `append()`.
+    fn append_rows(&mut self, table: &str, rows: &Bound<'_, PyAny>) -> R<()> {
+        for row in rows.try_iter()? {
+            let row = row?;
+            self.append(table, row.cast::<PyDict>().map_err(|_| PyTypeError::new_err("each row is a dict of heading to value"))?)?;
+        }
+        Ok(())
+    }
+
+    /// Sets one cell, keeping its format. The value is None (empties it), bool, int, float, str, a
+    /// date, or a `Formula`. A date is stored as a number, so the cell should already show dates.
+    fn set_cell(&mut self, sheet: &str, row: u32, col: u16, value: &Bound<'_, PyAny>) -> R<()> {
+        self.inner.set_cell(sheet, row, col, new_value(value)?).py_err()?;
+        Ok(())
+    }
+
+    /// Sets one cell given by name, such as `set_at("Data", "B2", 10)`.
+    fn set_at(&mut self, sheet: &str, cell: &str, value: &Bound<'_, PyAny>) -> R<()> {
+        let (row, col) = cell_of(cell)?;
+        self.set_cell(sheet, row, col, value)
+    }
+
+    /// True when the workbook was opened with a password (so saving locks it again).
+    #[getter]
+    fn has_password(&self) -> bool {
+        self.inner.has_password()
+    }
+
+    /// Forgets the password the workbook was opened with, so it saves unlocked.
+    fn remove_password(&mut self) {
+        self.inner.remove_password();
+    }
+
+    /// Writes the edited workbook, which may be over the file it came from: it is written beside it
+    /// and swapped in, so a failure never leaves half a file. `password` locks it with that password.
+    /// The editor is unchanged, so you may keep editing and save again.
+    #[pyo3(signature = (path, *, password = None))]
+    fn save(&self, py: Python<'_>, path: PathBuf, password: Option<&str>) -> R<()> {
+        py.detach(|| match password {
+            Some(p) => self.inner.save_with_password(&path, p),
+            None => self.inner.save(&path),
+        })
+        .py_err()
+    }
+
+    /// The edited workbook as bytes, optionally locked with `password`.
+    #[pyo3(signature = (*, password = None))]
+    fn to_bytes<'py>(&self, py: Python<'py>, password: Option<&str>) -> R<Bound<'py, PyBytes>> {
+        let bytes = py
+            .detach(|| match password {
+                Some(p) => self.inner.to_bytes_with_password(p),
+                None => self.inner.to_bytes(),
+            })
+            .py_err()?;
+        Ok(PyBytes::new(py, &bytes))
+    }
+
+    fn __repr__(&self) -> String {
+        "<excel_rs.Editor>".to_string()
     }
 }
 
@@ -1122,7 +1728,7 @@ fn parse_cell(cell: &str) -> R<(u32, u16)> {
 mod _native {
     #[pymodule_export]
     use super::{
-        CellError, ExcelError, Format, PasswordRequiredError, RowIter, SheetNotFoundError, Workbook, Worksheet, Writer, WrongPasswordError,
-        cell_name, column_name, open, parse_cell,
+        CellError, Editor, ExcelError, Format, Formula, PasswordRequiredError, RowIter, SheetNotFoundError, Workbook, Worksheet, Writer,
+        WrongPasswordError, cell_name, column_name, edit, open, parse_cell,
     };
 }

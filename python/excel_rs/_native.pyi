@@ -1,6 +1,6 @@
 import datetime as _dt
 from os import PathLike
-from typing import IO, Iterable, Iterator, List, Optional, Sequence, Tuple, TypedDict, Union, final
+from typing import IO, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, TypedDict, Union, final
 
 Value = Union[None, float, str, bool, _dt.date, _dt.datetime, _dt.time, "CellError"]
 WriteValue = Union[None, bool, int, float, str, _dt.date, _dt.datetime, _dt.time, "CellError"]
@@ -80,6 +80,13 @@ class TableColumnSpec(TypedDict, total=False):
     formula: str
     format: Format
 
+class SeriesSpec(TypedDict, total=False):
+    values: str
+    name: str
+    name_from: str
+    categories: str
+    color: str
+
 @final
 class Worksheet:
     @property
@@ -110,6 +117,86 @@ class Worksheet:
     def hide_gridlines(self) -> None: ...
     def set_zoom(self, percent: int) -> None: ...
     def set_tab_color(self, color: str) -> None: ...
+    def set_column_format(self, col: int, format: Format, last: Optional[int] = None) -> None: ...
+    def hide_columns(self, col: int, last: Optional[int] = None) -> None: ...
+    def hide_row(self, row: int) -> None: ...
+    def autofilter(self, area: str) -> None: ...
+    def write_rich(
+        self, row: int, col: int, runs: Iterable[Union[str, Tuple[str, Format]]], format: Optional[Format] = None
+    ) -> None: ...
+    def hyperlink(
+        self,
+        row: int,
+        col: int,
+        url: Optional[str] = None,
+        *,
+        location: Optional[str] = None,
+        text: Optional[str] = None,
+        tip: Optional[str] = None,
+        format: Optional[Format] = None,
+    ) -> None: ...
+    def note(
+        self,
+        row: int,
+        col: int,
+        text: str,
+        *,
+        author: Optional[str] = None,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+    ) -> None: ...
+    def conditional_format(
+        self,
+        area: Union[str, Sequence[str]],
+        format: Format,
+        *,
+        formula: Optional[str] = None,
+        operator: Optional[str] = None,
+        value: Union[None, float, str, bool, _dt.date] = None,
+        value2: Union[None, float, str, bool, _dt.date] = None,
+    ) -> None: ...
+    def data_validation(
+        self,
+        area: str,
+        *,
+        list: Union[None, str, Sequence[str]] = None,
+        whole: Optional[Tuple[str, float]] = None,
+        decimal: Optional[Tuple[str, float]] = None,
+        date: Union[None, Tuple[str, _dt.date], Tuple[str, _dt.date, _dt.date]] = None,
+        max_length: Optional[int] = None,
+        formula: Optional[str] = None,
+        style: str = "stop",
+        input: Optional[Tuple[str, str]] = None,
+        error: Optional[Tuple[str, str]] = None,
+        dropdown: bool = True,
+    ) -> None: ...
+    def insert_image(
+        self,
+        row: int,
+        col: int,
+        image: Union[str, "PathLike[str]", bytes],
+        *,
+        scale: Optional[Tuple[float, float]] = None,
+        size: Optional[Tuple[int, int]] = None,
+        offset: Optional[Tuple[int, int]] = None,
+        alt_text: Optional[str] = None,
+    ) -> None: ...
+    def insert_chart(
+        self,
+        row: int,
+        col: int,
+        kind: str,
+        series: Union[str, SeriesSpec, Sequence[Union[str, SeriesSpec]]],
+        *,
+        title: Optional[str] = None,
+        x_axis_title: Optional[str] = None,
+        y_axis_title: Optional[str] = None,
+        legend: Optional[str] = None,
+        grouping: Optional[str] = None,
+        size: Optional[Tuple[int, int]] = None,
+        offset: Optional[Tuple[int, int]] = None,
+        alt_text: Optional[str] = None,
+    ) -> None: ...
 
 @final
 class Writer:
@@ -142,6 +229,43 @@ class Writer:
     def set_properties(self, *, title: Optional[str] = None, author: Optional[str] = None, company: Optional[str] = None) -> None: ...
     def save(self, path: Union[str, "PathLike[str]"], *, format: Optional[str] = None, password: Optional[str] = None) -> None: ...
     def to_bytes(self, format: str = "xlsx", *, password: Optional[str] = None) -> bytes: ...
+
+@final
+class Formula:
+    """A formula for :class:`Editor`, such as ``Formula("=SUM(B2:B9)")``."""
+
+    def __init__(self, text: str) -> None: ...
+    @property
+    def text(self) -> str: ...
+
+EditValue = Union[None, bool, int, float, str, _dt.date, _dt.datetime, _dt.time, Formula]
+
+class EditTableInfo(TypedDict):
+    name: str
+    sheet: str
+    area: str
+    columns: List[str]
+
+@final
+class Editor:
+    """A workbook opened to change in place. Make one with :func:`edit`."""
+
+    def tables(self) -> List[EditTableInfo]: ...
+    def append(self, table: str, row: Mapping[str, EditValue]) -> None: ...
+    def append_rows(self, table: str, rows: Iterable[Mapping[str, EditValue]]) -> None: ...
+    def set_cell(self, sheet: str, row: int, col: int, value: EditValue) -> None: ...
+    def set_at(self, sheet: str, cell: str, value: EditValue) -> None: ...
+    @property
+    def has_password(self) -> bool: ...
+    def remove_password(self) -> None: ...
+    def save(self, path: Union[str, "PathLike[str]"], *, password: Optional[str] = None) -> None: ...
+    def to_bytes(self, *, password: Optional[str] = None) -> bytes: ...
+
+def edit(
+    source: Union[str, "PathLike[str]", bytes, IO[bytes]],
+    *,
+    password: Optional[str] = None,
+) -> Editor: ...
 
 def column_name(col: int) -> str: ...
 def cell_name(row: int, col: int) -> str: ...

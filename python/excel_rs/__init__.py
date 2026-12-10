@@ -18,6 +18,13 @@ Writing::
     sheet.write_rows(1, 0, [["Pen", 3], ["Ink", 1]])
     w.save("sales.xlsx", password="optional")
 
+Editing in place (everything else in the file is kept as it was)::
+
+    ed = excel_rs.edit("ledger.xlsx")
+    ed.append("Ledger", {"Client": "Example Traders", "Amount": 120.0})
+    ed.set_at("Summary", "B2", excel_rs.Formula("=SUM(Ledger[Amount])"))
+    ed.save("ledger.xlsx")
+
 pandas and polars: :func:`read_pandas`, :func:`read_polars` and :func:`write_frame`.
 """
 
@@ -29,8 +36,10 @@ from typing import IO, Any, List, Optional, Sequence, Union
 
 from ._native import (
     CellError,
+    Editor,
     ExcelError,
     Format,
+    Formula,
     PasswordRequiredError,
     RowIter,
     SheetNotFoundError,
@@ -40,6 +49,7 @@ from ._native import (
     Writer,
     cell_name,
     column_name,
+    edit,
     open,
     parse_cell,
 )
@@ -51,8 +61,10 @@ except PackageNotFoundError:  # running from a source tree
 
 __all__ = [
     "CellError",
+    "Editor",
     "ExcelError",
     "Format",
+    "Formula",
     "PasswordRequiredError",
     "RowIter",
     "SheetNotFoundError",
@@ -62,6 +74,7 @@ __all__ = [
     "Writer",
     "cell_name",
     "column_name",
+    "edit",
     "open",
     "parse_cell",
     "read_pandas",
