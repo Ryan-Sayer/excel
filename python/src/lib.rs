@@ -176,11 +176,14 @@ struct Convert<'py, 'b> {
     book: &'b excel::Workbook,
     shows: Vec<Option<Shows>>,
     strings: Vec<Option<Bound<'py, PyString>>>,
+    /// One Python `date` per whole-day serial: a column of dates repeats the same days, and a `date`
+    /// cannot be changed, so cells can share one.
+    days: std::collections::HashMap<i64, Bound<'py, PyAny>>,
 }
 
 impl<'py, 'b> Convert<'py, 'b> {
     fn new(py: Python<'py>, book: &'b excel::Workbook) -> Self {
-        Convert { py, book, shows: Vec::new(), strings: Vec::new() }
+        Convert { py, book, shows: Vec::new(), strings: Vec::new(), days: std::collections::HashMap::new() }
     }
 
     fn shows_of(&mut self, style: u32) -> Shows {
@@ -198,7 +201,17 @@ impl<'py, 'b> Convert<'py, 'b> {
             Value::Number(n) => PyFloat::new(py, n).into_any(),
             Value::Date(n) => {
                 let format_shows = self.shows_of(style);
-                date_value_as(py, n, self.book.is_1904(), format_shows)?
+                if matches!(format_shows, Shows::Date) && n.fract() == 0.0 && n.abs() < 1e7 {
+                    let key = n as i64;
+                    if let Some(d) = self.days.get(&key) {
+                        return Ok(d.clone());
+                    }
+                    let d = date_value_as(py, n, self.book.is_1904(), format_shows)?;
+                    self.days.insert(key, d.clone());
+                    d
+                } else {
+                    date_value_as(py, n, self.book.is_1904(), format_shows)?
+                }
             }
             Value::Text(s) => match string_id {
                 Some(id) => {
@@ -518,7 +531,7 @@ impl Workbook {
     fn iter_rows(&self, sheet: Option<&Bound<'_, PyAny>>) -> R<RowIter> {
         let name = sheet_name(&self.inner, sheet)?;
         let rows = RowsCell::try_new(Arc::clone(&self.inner), |book| book.rows(&name)).py_err()?;
-        Ok(RowIter { state: Mutex::new(IterState { rows, next: 0, pending: None, done: false, shows: Vec::new() }) })
+        Ok(RowIter { state: Mutex::new(IterState { rows, next: 0, pending: None, done: false, shows: Vec::new(), days: std::collections::HashMap::new() }) })
     }
 
     /// The tables (Insert › Table) in the workbook, as dicts: `name`, `sheet`, `area` (such as
@@ -601,6 +614,8 @@ struct IterState {
     done: bool,
     /// What each style's number format shows, worked out once.
     shows: Vec<Option<Shows>>,
+    /// One Python `date` per whole-day serial, shared by every cell on that day.
+    days: std::collections::HashMap<i64, Py<PyAny>>,
 }
 
 /// Rows of a sheet, one at a time. Made by `Workbook.iter_rows()`.
@@ -618,7 +633,7 @@ impl RowIter {
     fn __next__(&self, py: Python<'_>) -> R<Option<Py<PyList>>> {
         let mut st = self.state.lock().map_err(|_| ExcelError::new_err("the row reader broke in another thread"))?;
         if st.pending.is_none() && !st.done {
-            let IterState { rows: cell, shows: cache, .. } = &mut *st;
+            let IterState { rows: cell, shows: cache, days, .. } = &mut *st;
             let read: R<Option<(u32, Py<PyList>)>> = cell.with_dependent_mut(|book, rows| {
                 let Some(row) = rows.next_row().py_err()? else {
                     return Ok(None);
@@ -635,7 +650,18 @@ impl RowIter {
                                 cache.resize(i + 1, None);
                             }
                             let format_shows = *cache[i].get_or_insert_with(|| shows(book.number_format(cell.style)));
-                            date_value_as(py, n, book.is_1904(), format_shows)?
+                            if format_shows == Shows::Date && n.fract() == 0.0 && n.abs() < 1e7 {
+                                match days.get(&(n as i64)) {
+                                    Some(d) => d.bind(py).clone(),
+                                    None => {
+                                        let d = date_value_as(py, n, book.is_1904(), format_shows)?;
+                                        days.insert(n as i64, d.clone().unbind());
+                                        d
+                                    }
+                                }
+                            } else {
+                                date_value_as(py, n, book.is_1904(), format_shows)?
+                            }
                         }
                         other => to_py(py, other, book, cell.style)?,
                     };
