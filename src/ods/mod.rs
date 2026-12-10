@@ -9,6 +9,7 @@ pub(crate) mod numfmt;
 pub(crate) mod write;
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 
 use crate::cell::{Area, MAX_COL, MAX_ROW};
 use crate::cell_error::CellError;
@@ -73,7 +74,7 @@ pub(crate) fn read_package(archive: &Archive) -> Result<OdsBook> {
     if archive.contains("styles.xml") {
         parser.document(&archive.read_xml("styles.xml")?)?;
     }
-    parser.document(&archive.read_xml("content.xml")?)?;
+    parser.content(archive)?;
     parser.finish()
 }
 
@@ -101,6 +102,36 @@ struct RowState {
     style: Option<String>,
     cells: Vec<RawCell>,
     col: u32,
+}
+
+/// Where reading a document has got to, kept between the pieces of a document read in pieces.
+#[derive(Default)]
+struct Place {
+    style: Option<(String, String)>,
+    data_style: Option<(String, numfmt::Builder)>,
+    sheet: Option<SheetState>,
+    row: Option<RowState>,
+    in_p: u32,
+}
+
+/// Where the last `</table-row>` end tag (any prefix) in `buf` finishes, if there is one.
+fn last_row_end(buf: &[u8]) -> Option<usize> {
+    let mut end = buf.len();
+    while let Some(at) = memchr::memmem::rfind(&buf[..end], b"table-row>") {
+        // Back over a prefix such as `table:` to the `</` that must come before it.
+        let mut k = at;
+        if k > 0 && buf[k - 1] == b':' {
+            k -= 1;
+            while k > 0 && (buf[k - 1].is_ascii_alphanumeric() || matches!(buf[k - 1], b'_' | b'-' | b'.')) {
+                k -= 1;
+            }
+        }
+        if k >= 2 && &buf[k - 2..k] == b"</" {
+            return Some(at + b"table-row>".len());
+        }
+        end = at;
+    }
+    None
 }
 
 /// The cell being read. Attribute values are borrowed raw (still escaped) from the document, so a
@@ -307,14 +338,60 @@ impl Parser {
     }
 
     /// Reads one XML document: `styles.xml`, `content.xml` or a whole flat file.
-    fn document<'a>(&mut self, bytes: &'a [u8]) -> Result<()> {
+    fn document(&mut self, bytes: &[u8]) -> Result<()> {
+        self.feed(&mut Place::default(), bytes)
+    }
+
+    /// Reads `content.xml` from the package a piece at a time, so the whole inflated document (often
+    /// ten or more times the file) is never in memory at once. Each piece ends just after a
+    /// `</table:table-row>`: a `<` cannot appear unescaped in text or attribute values, so that can only
+    /// be markup, and no cell is open there.
+    fn content(&mut self, archive: &Archive) -> Result<()> {
+        const PIECE: usize = 4 << 20;
+        let mut src = archive.stream("content.xml")?;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut place = Place::default();
+        let mut first = true;
+        loop {
+            let old = buf.len();
+            buf.resize(old + PIECE, 0);
+            let mut got = 0;
+            while old + got < buf.len() {
+                let n = src.read(&mut buf[old + got..]).map_err(|e| Error::Zip(format!("content.xml could not be inflated: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+            buf.truncate(old + got);
+            if first {
+                first = false;
+                if buf.starts_with(&[0xFF, 0xFE]) || buf.starts_with(&[0xFE, 0xFF]) {
+                    // UTF-16, which no spreadsheet program writes: read it whole, converted.
+                    drop(buf);
+                    return self.document(&archive.read_xml("content.xml")?);
+                }
+                if buf.starts_with(b"\xEF\xBB\xBF") {
+                    buf.drain(..3);
+                }
+            }
+            let done = got == 0 || buf.len() < old + PIECE;
+            let cut = if done { buf.len() } else { last_row_end(&buf).unwrap_or(0) };
+            if cut > 0 {
+                self.feed(&mut place, &buf[..cut])?;
+                buf.drain(..cut);
+            }
+            if done {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Reads a run of a document, carrying on from `place` (where the run before left off).
+    fn feed<'a>(&mut self, place: &mut Place, bytes: &'a [u8]) -> Result<()> {
         let mut r = Reader::new(bytes);
-        let mut style: Option<(String, String)> = None;
-        let mut data_style: Option<(String, numfmt::Builder)> = None;
-        let mut sheet: Option<SheetState> = None;
-        let mut row: Option<RowState> = None;
+        let Place { mut style, mut data_style, mut sheet, mut row, mut in_p } = std::mem::take(place);
         let mut cell: Option<CellState<'a>> = None;
-        let mut in_p = 0u32;
         loop {
             let event = r.next();
             match event {
@@ -544,6 +621,7 @@ impl Parser {
                 }
             }
         }
+        *place = Place { style, data_style, sheet, row, in_p };
         Ok(())
     }
 
