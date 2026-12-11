@@ -1,6 +1,6 @@
 [package]
 name = "excel-python"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Python bindings for the excel crate, published to PyPI as excel-rs."
