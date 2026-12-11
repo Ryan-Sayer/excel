@@ -116,6 +116,12 @@ impl<'r> Row<'r> {
         Some(self.cell_at(&self.cells[i]))
     }
 
+    /// The cells as the reader holds them, with the text kept beside the row (what `Slot::Inline`
+    /// points into). For building a grid without turning every shared string into text.
+    pub(crate) fn raw(&self) -> (&'r [RawCell], &'r str) {
+        (self.cells, self.text)
+    }
+
     /// True when the row has no cells. (A row that holds only formatted empty cells is not empty:
     /// it has cells, with `Value::Empty` in them.)
     pub fn is_empty(&self) -> bool {
