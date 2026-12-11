@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>latest</LangVersion>
+    <IsAotCompatible>true</IsAotCompatible>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <RootNamespace>ExcelRs</RootNamespace>
+
+    <PackageId>ExcelRs</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>Ryan Sayer</Authors>
+    <Description>Read, write and edit Excel workbooks (.xlsx, .xlsm, .xlsb, .xls, .ods, CSV), password-protected ones included, from .NET. Built on the excel Rust crate; no Excel, COM or other installs needed.</Description>
+    <PackageTags>excel;xlsx;xls;xlsb;ods;csv;spreadsheet</PackageTags>
+    <PackageLicenseExpression>MIT OR Apache-2.0</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/Ryan-Sayer/excel</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/Ryan-Sayer/excel</RepositoryUrl>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="/" />
+  </ItemGroup>
+
+  <!--
+    The native library. CI builds it for each platform into dotnet/runtimes/<rid>/native/ and packs
+    them all. For local work, the release build of this checkout (cargo build -\-release -p excel-dotnet)
+    is copied next to the assembly instead.
+  -->
+  <ItemGroup>
+    <None Include="../../runtimes/**/*" Pack="true" PackagePath="runtimes/" />
+  </ItemGroup>
+  <ItemGroup Condition="!Exists('../../runtimes')">
+    <None Include="../../../target/release/excel_native.dll" Condition="Exists('../../../target/release/excel_native.dll')" Link="excel_native.dll" CopyToOutputDirectory="PreserveNewest" Pack="false" />
+    <None Include="../../../target/release/libexcel_native.so" Condition="Exists('../../../target/release/libexcel_native.so')" Link="libexcel_native.so" CopyToOutputDirectory="PreserveNewest" Pack="false" />
+    <None Include="../../../target/release/libexcel_native.dylib" Condition="Exists('../../../target/release/libexcel_native.dylib')" Link="libexcel_native.dylib" CopyToOutputDirectory="PreserveNewest" Pack="false" />
+  </ItemGroup>
+
+</Project>

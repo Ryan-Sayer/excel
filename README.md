@@ -97,6 +97,13 @@ while let Some(row) = rows.next_row()? {
 password-protected workbooks, writing with formats, formulas and tables, and pandas and polars
 helpers. See its [README](python/README.md).
 
+## From .NET
+
+[`dotnet/`](dotnet) builds `ExcelRs`, a NuGet package over this crate for .NET 8 and later: reading
+every format here into typed cells or a `DataTable`, row-by-row reading, writing with formats,
+formulas and tables, editing in place, and password-protected workbooks. See its
+[README](dotnet/README.md).
+
 ## What it does
 
 | Format | Read | Write | Edit in place |

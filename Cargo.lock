@@ -394,6 +394,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "excel-dotnet"
+version = "0.1.0"
+dependencies = [
+ "excel",
+ "self_cell",
+]
+
+[[package]]
 name = "excel-python"
 version = "0.1.0"
 dependencies = [

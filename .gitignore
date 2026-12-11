@@ -6,3 +6,8 @@ __pycache__/
 *.so
 /python/dist/
 *.pdb
+
+# .NET
+/dotnet/runtimes/
+bin/
+obj/
