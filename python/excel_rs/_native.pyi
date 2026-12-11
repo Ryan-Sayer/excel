@@ -40,6 +40,22 @@ class TableInfo(TypedDict):
     header_rows: int
     totals_rows: int
 
+class DataValidationInfo(TypedDict):
+    type: str
+    operator: Optional[str]
+    sqref: str
+    formula1: Optional[str]
+    formula2: Optional[str]
+    error_style: str
+    error_title: Optional[str]
+    error: Optional[str]
+    prompt_title: Optional[str]
+    prompt: Optional[str]
+    allow_blank: bool
+    show_dropdown: bool
+    show_error: bool
+    show_prompt: bool
+
 @final
 class Workbook:
     """A workbook opened for reading. Make one with :func:`open`."""
@@ -59,6 +75,7 @@ class Workbook:
     def tables(self) -> List[TableInfo]: ...
     def read_table(self, name: str) -> List[List[Value]]: ...
     def merged_cells(self, sheet: SheetRef = None) -> List[str]: ...
+    def data_validations(self, sheet: SheetRef = None) -> List[DataValidationInfo]: ...
     def to_arrow(self, sheet: SheetRef = None, *, area: Optional[str] = None, header: Optional[int] = 0) -> "ArrowTable": ...
 
 @final
@@ -263,6 +280,35 @@ class Editor:
     """A workbook opened to change in place. Make one with :func:`edit`."""
 
     def tables(self) -> List[EditTableInfo]: ...
+    @property
+    def defined_names(self) -> List[DefinedName]: ...
+    def add_table(
+        self,
+        sheet: str,
+        name: str,
+        area: str,
+        *,
+        columns: Optional[Sequence[str]] = None,
+        style: Optional[str] = None,
+        filter: bool = True,
+    ) -> None: ...
+    def define_name(self, name: str, refers_to: str, sheet: Optional[str] = None) -> None: ...
+    def remove_name(self, name: str, sheet: Optional[str] = None) -> None: ...
+    def add_data_validation(
+        self,
+        sheet: str,
+        area: str,
+        *,
+        list_from: Optional[str] = None,
+        list_of: Optional[Sequence[str]] = None,
+        error_style: str = "stop",
+        error_title: Optional[str] = None,
+        error: Optional[str] = None,
+        prompt_title: Optional[str] = None,
+        prompt: Optional[str] = None,
+        allow_blank: bool = True,
+        dropdown: bool = True,
+    ) -> None: ...
     def append(self, table: str, row: Mapping[str, EditValue]) -> None: ...
     def append_rows(self, table: str, rows: Iterable[Mapping[str, EditValue]]) -> None: ...
     def set_cell(self, sheet: str, row: int, col: int, value: EditValue) -> None: ...

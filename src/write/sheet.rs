@@ -323,6 +323,7 @@ pub struct DataValidation {
     error: Option<(String, String)>,
     input: Option<(String, String)>,
     dropdown: bool,
+    allow_blank: bool,
 }
 
 impl DataValidation {
@@ -337,6 +338,7 @@ impl DataValidation {
             error: None,
             input: None,
             dropdown: true,
+            allow_blank: true,
         }
     }
 
@@ -416,6 +418,68 @@ impl DataValidation {
     pub fn without_dropdown(mut self) -> Self {
         self.dropdown = false;
         self
+    }
+
+    /// Whether an empty cell passes the rule (Excel's "Ignore blank"). On unless turned off.
+    pub fn allow_blank(mut self, allow: bool) -> Self {
+        self.allow_blank = allow;
+        self
+    }
+
+    /// The areas the rule covers.
+    pub(crate) fn areas(&self) -> &[Area] {
+        &self.areas
+    }
+
+    /// The `<dataValidation>` element. `prefix` is the namespace prefix the sheet's elements use (`x:`
+    /// or nothing), so the editor can add one to a sheet another program wrote.
+    pub(crate) fn render(&self, out: &mut Vec<u8>, prefix: &str) {
+        let kind = match self.kind {
+            DvKind::List => "list",
+            DvKind::Date => "date",
+            DvKind::Whole => "whole",
+            DvKind::Decimal => "decimal",
+            DvKind::TextLength => "textLength",
+            DvKind::Custom => "custom",
+        };
+        out.extend_from_slice(format!("<{prefix}dataValidation type=\"{kind}\"").as_bytes());
+        if self.error_style != "stop" {
+            out.extend_from_slice(format!(" errorStyle=\"{}\"", self.error_style).as_bytes());
+        }
+        if let Some(op) = self.operator.filter(|o| *o != "between") {
+            out.extend_from_slice(format!(" operator=\"{op}\"").as_bytes());
+        }
+        if self.allow_blank {
+            out.extend_from_slice(b" allowBlank=\"1\"");
+        }
+        if self.kind == DvKind::List && !self.dropdown {
+            // Excel's flag is inverted: showDropDown="1" hides the arrow.
+            out.extend_from_slice(b" showDropDown=\"1\"");
+        }
+        out.extend_from_slice(b" showInputMessage=\"1\" showErrorMessage=\"1\"");
+        if let Some((title, msg)) = &self.error {
+            out.extend_from_slice(b" errorTitle=\"");
+            escape_attr_into(out, title);
+            out.extend_from_slice(b"\" error=\"");
+            escape_attr_into(out, msg);
+            out.push(b'"');
+        }
+        if let Some((title, msg)) = &self.input {
+            out.extend_from_slice(b" promptTitle=\"");
+            escape_attr_into(out, title);
+            out.extend_from_slice(b"\" prompt=\"");
+            escape_attr_into(out, msg);
+            out.push(b'"');
+        }
+        out.extend_from_slice(format!(" sqref=\"{}\"><{prefix}formula1>", sqref(&self.areas)).as_bytes());
+        escape_plain_into(out, &self.formula1);
+        out.extend_from_slice(format!("</{prefix}formula1>").as_bytes());
+        if let Some(f2) = &self.formula2 {
+            out.extend_from_slice(format!("<{prefix}formula2>").as_bytes());
+            escape_plain_into(out, f2);
+            out.extend_from_slice(format!("</{prefix}formula2>").as_bytes());
+        }
+        out.extend_from_slice(format!("</{prefix}dataValidation>").as_bytes());
     }
 
     /// Excel repairs a file whose rule or messages are longer than it allows: 255 characters for a
@@ -950,11 +1014,11 @@ impl Worksheet {
     }
 }
 
-fn overlaps(a: &Area, b: &Area) -> bool {
+pub(crate) fn overlaps(a: &Area, b: &Area) -> bool {
     a.first_row <= b.last_row && b.first_row <= a.last_row && a.first_col <= b.last_col && b.first_col <= a.last_col
 }
 
-fn valid_table_name(name: &str) -> bool {
+pub(crate) fn valid_table_name(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else { return false };
     if !(first.is_alphabetic() || first == '_' || first == '\\') {
@@ -1444,50 +1508,7 @@ pub(crate) fn render_tail(ws: &Worksheet, p: &Prepared) -> Vec<u8> {
     if !ws.validations.is_empty() {
         out.extend_from_slice(format!("<dataValidations count=\"{}\">", ws.validations.len()).as_bytes());
         for v in &ws.validations {
-            let kind = match v.kind {
-                DvKind::List => "list",
-                DvKind::Date => "date",
-                DvKind::Whole => "whole",
-                DvKind::Decimal => "decimal",
-                DvKind::TextLength => "textLength",
-                DvKind::Custom => "custom",
-            };
-            out.extend_from_slice(format!("<dataValidation type=\"{kind}\"").as_bytes());
-            if v.error_style != "stop" {
-                out.extend_from_slice(format!(" errorStyle=\"{}\"", v.error_style).as_bytes());
-            }
-            if let Some(op) = v.operator.filter(|o| *o != "between") {
-                out.extend_from_slice(format!(" operator=\"{op}\"").as_bytes());
-            }
-            out.extend_from_slice(b" allowBlank=\"1\"");
-            if v.kind == DvKind::List && !v.dropdown {
-                // Excel's flag is inverted: showDropDown="1" hides the arrow.
-                out.extend_from_slice(b" showDropDown=\"1\"");
-            }
-            out.extend_from_slice(b" showInputMessage=\"1\" showErrorMessage=\"1\"");
-            if let Some((title, msg)) = &v.error {
-                out.extend_from_slice(b" errorTitle=\"");
-                escape_attr_into(&mut out, title);
-                out.extend_from_slice(b"\" error=\"");
-                escape_attr_into(&mut out, msg);
-                out.push(b'"');
-            }
-            if let Some((title, msg)) = &v.input {
-                out.extend_from_slice(b" promptTitle=\"");
-                escape_attr_into(&mut out, title);
-                out.extend_from_slice(b"\" prompt=\"");
-                escape_attr_into(&mut out, msg);
-                out.push(b'"');
-            }
-            out.extend_from_slice(format!(" sqref=\"{}\"><formula1>", sqref(&v.areas)).as_bytes());
-            escape_plain_into(&mut out, &v.formula1);
-            out.extend_from_slice(b"</formula1>");
-            if let Some(f2) = &v.formula2 {
-                out.extend_from_slice(b"<formula2>");
-                escape_plain_into(&mut out, f2);
-                out.extend_from_slice(b"</formula2>");
-            }
-            out.extend_from_slice(b"</dataValidation>");
+            v.render(&mut out, "");
         }
         out.extend_from_slice(b"</dataValidations>");
     }

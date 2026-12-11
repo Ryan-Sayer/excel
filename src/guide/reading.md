@@ -505,6 +505,36 @@ Merged areas sit after the cell data in the sheet's XML. The crate reads that ta
 call `merged_cells` once for each sheet, not once for each cell. It works for `.xls` and XML
 Spreadsheet 2003 files too.
 
+## Data validations
+
+[`Workbook::data_validations`](crate::Workbook::data_validations) lists a sheet's data validation
+rules (Data › Data Validation): dropdown lists and limits on what may be typed, each a
+[`Validation`](crate::Validation) with its kind, the cells it covers (`sqref`), its formulas as
+stored, its error style and messages, and whether blanks are allowed.
+
+```rust
+use excel::write::{DataValidation, Workbook as Writer};
+use excel::{Area, Workbook};
+
+let mut w = Writer::new();
+let id = w.add_sheet("Ledger")?;
+w.define_name("InsurerList", "=Lists!$A$2:$A$9");
+w.sheet(id).data_validation(DataValidation::list_from(Area::parse("D2:D500")?, "=InsurerList").warning());
+let book = Workbook::from_bytes(w.to_bytes()?)?;
+
+let rules = book.data_validations("Ledger")?;
+assert_eq!((rules[0].kind.as_str(), rules[0].sqref.as_str()), ("list", "D2:D500"));
+assert_eq!(rules[0].formula1.as_deref(), Some("InsurerList")); // as stored: no `=`
+assert_eq!(rules[0].error_style, "warning");
+# Ok::<(), excel::Error>(())
+```
+
+Like merged areas, the rules are read from the part of the sheet after the cells, so the cells are
+not parsed. Rules Excel keeps in an extension (some lists whose source is on another sheet) are
+included. Only `.xlsx` and `.xlsm` files are read: for `.xlsb`, `.xls`, XML Spreadsheet 2003 and
+`.ods` it is [`Error::Unsupported`](crate::Error::Unsupported) rather than an empty list that would
+look like no rules. A CSV file has none.
+
 ## Error values
 
 A formula can end in an error, and a cell can simply hold one. These are not Rust errors; they are

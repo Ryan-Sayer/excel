@@ -531,7 +531,16 @@ impl Workbook {
     fn iter_rows(&self, sheet: Option<&Bound<'_, PyAny>>) -> R<RowIter> {
         let name = sheet_name(&self.inner, sheet)?;
         let rows = RowsCell::try_new(Arc::clone(&self.inner), |book| book.rows(&name)).py_err()?;
-        Ok(RowIter { state: Mutex::new(IterState { rows, next: 0, pending: None, done: false, shows: Vec::new(), days: std::collections::HashMap::new() }) })
+        Ok(RowIter {
+            state: Mutex::new(IterState {
+                rows,
+                next: 0,
+                pending: None,
+                done: false,
+                shows: Vec::new(),
+                days: std::collections::HashMap::new(),
+            }),
+        })
     }
 
     /// The tables (Insert › Table) in the workbook, as dicts: `name`, `sheet`, `area` (such as
@@ -588,6 +597,42 @@ impl Workbook {
     fn merged_cells(&self, sheet: Option<&Bound<'_, PyAny>>) -> R<Vec<String>> {
         let name = sheet_name(&self.inner, sheet)?;
         Ok(self.inner.merged_cells(&name).py_err()?.into_iter().map(area_text).collect())
+    }
+
+    /// A sheet's data validation rules (dropdown lists and limits on what may be typed), as dicts:
+    /// `type` (`"list"`, `"whole"`, `"decimal"`, `"date"`, `"time"`, `"textLength"`, `"custom"` or
+    /// `"none"`), `operator` (for the kinds that compare, else None), `sqref` (the cells, such as
+    /// `"C2:C500"`, several separated by spaces), `formula1` and `formula2` (as stored, without `=`:
+    /// a list's source such as `"InsurerList"`, or its choices such as `'"Open,Closed"'`),
+    /// `error_style` (`"stop"`, `"warning"` or `"information"`), `error_title`, `error`,
+    /// `prompt_title`, `prompt`, `allow_blank`, `show_dropdown`, `show_error` and `show_prompt`.
+    ///
+    /// Read from `.xlsx` and `.xlsm` files; a CSV file has none, and other formats raise ExcelError.
+    #[pyo3(signature = (sheet = None))]
+    fn data_validations<'py>(&self, py: Python<'py>, sheet: Option<&Bound<'py, PyAny>>) -> R<Vec<Bound<'py, PyDict>>> {
+        let name = sheet_name(&self.inner, sheet)?;
+        let rules = self.inner.data_validations(&name).py_err()?;
+        rules
+            .iter()
+            .map(|v| {
+                let d = PyDict::new(py);
+                d.set_item("type", &v.kind)?;
+                d.set_item("operator", &v.operator)?;
+                d.set_item("sqref", &v.sqref)?;
+                d.set_item("formula1", &v.formula1)?;
+                d.set_item("formula2", &v.formula2)?;
+                d.set_item("error_style", &v.error_style)?;
+                d.set_item("error_title", &v.error_title)?;
+                d.set_item("error", &v.error)?;
+                d.set_item("prompt_title", &v.prompt_title)?;
+                d.set_item("prompt", &v.prompt)?;
+                d.set_item("allow_blank", v.allow_blank)?;
+                d.set_item("show_dropdown", v.show_dropdown)?;
+                d.set_item("show_error", v.show_error)?;
+                d.set_item("show_prompt", v.show_prompt)?;
+                Ok(d)
+            })
+            .collect()
     }
 
     fn __repr__(&self) -> String {
@@ -1675,8 +1720,8 @@ fn new_value(v: &Bound<'_, PyAny>) -> R<excel::NewValue> {
     })
 }
 
-/// A workbook opened to change in place: append rows to tables and set cells, keeping everything
-/// else in the file exactly as it was (formats, charts, macros, pivot tables). Make one with
+/// A workbook opened to change in place: append rows to tables, set cells, and add tables, defined
+/// names and dropdowns, keeping everything else in the file exactly as it was (formats, charts, macros, pivot tables). Make one with
 /// `excel_rs.edit()`. Only `.xlsx` and `.xlsm` files can be edited.
 ///
 /// Nothing changes until `save()`. A workbook opened with a password is locked with it again on
@@ -1733,6 +1778,115 @@ impl Editor {
                 Ok(d)
             })
             .collect()
+    }
+
+    /// The defined names as they were when the file was opened: dicts with `name`, `refers_to`,
+    /// `sheet` (the position of the sheet a local name belongs to, or None) and `hidden`.
+    #[getter]
+    fn defined_names<'py>(&self, py: Python<'py>) -> R<Vec<Bound<'py, PyDict>>> {
+        self.inner
+            .defined_names()
+            .iter()
+            .map(|n| {
+                let d = PyDict::new(py);
+                d.set_item("name", &n.name)?;
+                d.set_item("refers_to", &n.formula)?;
+                d.set_item("sheet", n.sheet)?;
+                d.set_item("hidden", n.hidden)?;
+                Ok(d)
+            })
+            .collect()
+    }
+
+    /// Makes a new Excel table over cells already on a sheet, such as
+    /// `add_table("Lists", "Insurers", "A1:A40")`. The first row of `area` is the header row. The
+    /// column names are the header cells' text (an empty one becomes `Column1`, `Column2`…, a repeated
+    /// one gets a number, as Excel does it) unless `columns` gives them; either way they are written
+    /// into the header cells. `style` is a table style such as `"TableStyleLight9"`; `filter=False`
+    /// leaves out the filter buttons.
+    ///
+    /// Raises ExcelError for a name a table or defined name already has, an area that overlaps
+    /// another table, merged cells or the sheet's filter, or an area with no row under the header.
+    /// Rows can then be added with `append()`.
+    #[pyo3(signature = (sheet, name, area, *, columns = None, style = None, filter = true))]
+    fn add_table(&mut self, sheet: &str, name: &str, area: &str, columns: Option<Vec<String>>, style: Option<&str>, filter: bool) -> R<()> {
+        let mut t = excel::NewTable::new(name, Area::parse(area).py_err()?);
+        if let Some(c) = &columns {
+            t = t.columns(&c.iter().map(String::as_str).collect::<Vec<_>>());
+        }
+        if let Some(s) = style {
+            t = t.style(s);
+        }
+        if !filter {
+            t = t.without_filter();
+        }
+        self.inner.add_table(sheet, t).py_err()?;
+        Ok(())
+    }
+
+    /// Defines a name, or replaces the one already called that: `refers_to` is a formula as typed in
+    /// Excel, such as `"=Insurers[Insurer]"` or `"=Lists!$A$2:$A$40"`. With `sheet`, the name is local
+    /// to that sheet. Names are kept in Excel's order.
+    #[pyo3(signature = (name, refers_to, sheet = None))]
+    fn define_name(&mut self, name: &str, refers_to: &str, sheet: Option<&str>) -> R<()> {
+        self.inner.define_name(name, refers_to, sheet).py_err()?;
+        Ok(())
+    }
+
+    /// Removes a defined name: the workbook one, or with `sheet` the one local to that sheet. Raises
+    /// ExcelError if there is no such name.
+    #[pyo3(signature = (name, sheet = None))]
+    fn remove_name(&mut self, name: &str, sheet: Option<&str>) -> R<()> {
+        self.inner.remove_name(name, sheet).py_err()?;
+        Ok(())
+    }
+
+    /// Adds a dropdown to cells: `list_from` is the source of its choices (`"=InsurerList"`,
+    /// `"=Lists!$A$2:$A$40"`), or `list_of` the choices themselves (short lists: at most 255
+    /// characters in all). `error_style` is `"stop"` (refuse other values), `"warning"` or
+    /// `"information"`; `error_title` and `error` are the message shown for a value not in the list,
+    /// `prompt_title` and `prompt` the hint shown when a cell is selected. The sheet's other rules
+    /// are kept.
+    #[pyo3(signature = (sheet, area, *, list_from = None, list_of = None, error_style = "stop", error_title = None, error = None,
+        prompt_title = None, prompt = None, allow_blank = true, dropdown = true))]
+    #[allow(clippy::too_many_arguments)]
+    fn add_data_validation(
+        &mut self,
+        sheet: &str,
+        area: &str,
+        list_from: Option<&str>,
+        list_of: Option<Vec<String>>,
+        error_style: &str,
+        error_title: Option<&str>,
+        error: Option<&str>,
+        prompt_title: Option<&str>,
+        prompt: Option<&str>,
+        allow_blank: bool,
+        dropdown: bool,
+    ) -> R<()> {
+        let a = Area::parse(area).py_err()?;
+        let mut dv = match (list_from, &list_of) {
+            (Some(source), None) => write::DataValidation::list_from(a, source),
+            (None, Some(choices)) => write::DataValidation::list_of(a, &choices.iter().map(String::as_str).collect::<Vec<_>>()),
+            _ => return Err(PyValueError::new_err("give one of list_from or list_of")),
+        };
+        dv = match error_style {
+            "stop" => dv,
+            "warning" => dv.warning(),
+            "information" => dv.information(),
+            other => return Err(PyValueError::new_err(format!("unknown error_style {other:?}: use stop, warning or information"))),
+        };
+        if error_title.is_some() || error.is_some() {
+            dv = dv.error_message(error_title.unwrap_or(""), error.unwrap_or(""));
+        }
+        if prompt_title.is_some() || prompt.is_some() {
+            dv = dv.input_message(prompt_title.unwrap_or(""), prompt.unwrap_or(""));
+        }
+        if !dropdown {
+            dv = dv.without_dropdown();
+        }
+        self.inner.add_data_validation(sheet, dv.allow_blank(allow_blank)).py_err()?;
+        Ok(())
     }
 
     /// Adds a row to the bottom of a table. `row` maps column headings (any case) to values; columns

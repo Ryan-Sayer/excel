@@ -1,6 +1,7 @@
 # Editing
 
-[`Editor`](crate::Editor) changes a workbook that already exists: add rows to a table, set cells.
+[`Editor`](crate::Editor) changes a workbook that already exists: add rows to a table, set cells,
+add tables, defined names and data validations (dropdowns).
 It is for the file somebody built and keeps using, full of formatting, pivot tables, macros and
 formulas, where "open it, change it, save it" must not lose anything.
 
@@ -42,6 +43,8 @@ assert_eq!(range.formula(3, 2), Some("Ledger[[#This Row],[Amount]]*0.15"));
 
 - **Only what changes is rewritten.** A table append rewrites the table's definition and the rows it
   adds to. A `set_cell` rewrites that one row. Within a sheet, every other row is copied as it was.
+  A new table, name or validation adds its element in the place the file format wants it and leaves
+  the rest of the part as it was.
 - **Everything else is copied exactly.** Styles, pivot tables and their caches, macros, images, charts,
   comments, defined names, and extensions this crate knows nothing about are copied without being
   read, **still compressed**. This is why a file with features the crate cannot read can still be
@@ -180,7 +183,10 @@ let bytes = editor.to_bytes()?;
 - The cell **keeps its style**. If the cell is new, it takes the style of its row if the row is
   formatted, or else of its column, as typing into it in Excel does.
 - Setting a cell inside a table resolves `[@Column]` in a formula against that table.
-- The sheet name must match exactly here (unlike the reader, which ignores case).
+- The sheet name matches as in Excel: exactly first, then ignoring case.
+- The cell may be anywhere: in a row or column with nothing in it yet, past the sheet's used area,
+  or just beside a table. The sheet's recorded used area (`<dimension>`) grows to take it in. A cell
+  beside or under a table does not make the table grow; use `append` for that.
 - Setting the same cell twice keeps the last value. `set_cell` runs after table appends, so if both
   touch a cell the `set_cell` wins.
 - Refused: a sheet that does not exist ([`Error::NoSuchSheet`](crate::Error::NoSuchSheet)), a cell past
@@ -189,10 +195,62 @@ let bytes = editor.to_bytes()?;
   would change all of them. Clear or change the others, or use Excel.
 - Edits to the cells of a formula that other cells share are fine; only the master is protected.
 
+## Tables, names and dropdowns
+
+A common job: a list on one sheet becomes a table, a defined name points at its column, and a
+column of a big table on another sheet gets a dropdown that takes its choices from the name. Excel
+does not take a table reference straight in a dropdown's source, which is why the name is there.
+
+```rust
+use excel::{Area, Editor, NewTable, Workbook};
+use excel::write::DataValidation;
+# use excel::write::{Table, TableColumn, Workbook as Writer};
+# let bytes = {
+#     let mut w = Writer::new();
+#     let ledger = w.add_sheet("Ledger")?;
+#     let lists = w.add_sheet("Lists")?;
+#     w.sheet(lists).write(0, 0, "Insurer", None)?.write(1, 0, "Example Mutual", None)?.write(2, 0, "Sample Assurance", None)?;
+#     let s = w.sheet(ledger);
+#     s.add_table(Table::new("Ledger", Area::parse("A1:B2")?, vec![TableColumn::new("Client"), TableColumn::new("Insurer")]))?;
+#     s.write(1, 0, "Client One", None)?;
+#     w.to_bytes()?
+# };
+let mut editor = Editor::from_bytes(bytes)?;
+editor.add_table("Lists", NewTable::new("Insurers", Area::parse("A1:A3")?))?;
+editor.define_name("InsurerList", "=Insurers[Insurer]", None)?;
+editor.add_data_validation(
+    "Ledger",
+    DataValidation::list_from(Area::parse("B2:B5000")?, "=InsurerList")
+        .warning()
+        .error_message("Unknown insurer", "Pick an insurer from the list"),
+)?;
+
+let book = Workbook::from_bytes(editor.to_bytes()?)?;
+assert_eq!(book.table("Insurers")?.columns[0].name, "Insurer");
+assert_eq!(book.defined_names()[0].formula, "Insurers[Insurer]");
+assert_eq!(book.data_validations("Ledger")?[0].formula1.as_deref(), Some("InsurerList"));
+# Ok::<(), excel::Error>(())
+```
+
+- [`add_table`](crate::Editor::add_table) makes the table part, its relationship from the sheet, its
+  content type and the sheet's `tableParts` entry, with a table id no other table has. The column
+  names come from the header cells (an empty one becomes `Column1`, `Column2`…, a repeated one gets a
+  number, as Excel does it), or from [`NewTable::columns`](crate::NewTable::columns); they are
+  written into the header cells as text. A new table can be appended to straight away.
+- [`define_name`](crate::Editor::define_name) adds a name or replaces the definition of one that
+  exists; [`remove_name`](crate::Editor::remove_name) takes one out. Names are kept in Excel's order.
+- [`add_data_validation`](crate::Editor::add_data_validation) takes the writer's
+  [`DataValidation`](crate::write::DataValidation) and adds it to the sheet's other rules. A rule over
+  a table that rows are appended to in the same edit grows with it.
+- Read them back with [`Workbook::tables`](crate::Workbook::tables),
+  [`Workbook::defined_names`](crate::Workbook::defined_names) and
+  [`Workbook::data_validations`](crate::Workbook::data_validations).
+
 ## Recalculation
 
 New formula cells have no stored result, and the crate does not calculate. So when there is any
-edit, the crate does two things to the workbook:
+cell edit, the crate does two things to the workbook (a changed defined name does the first only,
+since formulas that use it may give a different result):
 
 - it marks the workbook to **recalculate everything when it opens** (`fullCalcOnLoad`), so Excel fills in
   every result the moment the file is opened; and
@@ -234,6 +292,9 @@ Excel first.
 | Appending under a **totals row** | Moving the totals row is not supported yet. |
 | Appending where **cells already are** | It would overwrite data you did not ask to change. |
 | Changing a **shared formula's master** | The other cells' formulas would change with it. |
+| A table or name **called what a table or name already is** | Excel would repair the file. |
+| A table over **another table, merged cells or the sheet's filter** | Excel does not allow it. |
+| A data validation list or formula over 255 characters | Excel cannot store it. |
 | NaN or infinity, text over 32,767 characters, cells past the sheet | Excel cannot open such a file. |
 | A dynamic array in a workbook with no dynamic-array metadata | Excel would repair the file. |
 | Workbooks over 4 GB or with over 65,535 parts | The package writer's limits. |
