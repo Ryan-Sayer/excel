@@ -526,7 +526,10 @@ mod tests {
         let small = b"hello".to_vec();
         let bytes = write_package(
             vec![
-                Item::New(NewPart { name: "big.xml".into(), chunks: vec![Chunk::Raw(text[..5_000_000].to_vec()), Chunk::Raw(text[5_000_000..].to_vec())] }),
+                Item::New(NewPart {
+                    name: "big.xml".into(),
+                    chunks: vec![Chunk::Raw(text[..5_000_000].to_vec()), Chunk::Raw(text[5_000_000..].to_vec())],
+                }),
                 Item::New(NewPart::whole("small.txt", small.clone())),
                 Item::New(NewPart::whole("empty", Vec::new())),
             ],
