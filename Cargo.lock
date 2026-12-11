@@ -366,7 +366,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "excel"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "aes",
  "cbc",
@@ -405,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "excel-python"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "arrow-array",
  "arrow-schema",

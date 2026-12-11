@@ -7,6 +7,8 @@ bumps the minor number).
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-11
+
 ### Changed
 
 - **The writer uses less memory:** each cell is held in 24 bytes instead of 40 until the workbook is
@@ -316,7 +318,8 @@ First release, published as `excel`.
   module; the `cell` module and `Area`; `is_open_in_excel`.
 - Dual licence, MIT or Apache-2.0.
 
-[Unreleased]: https://github.com/Ryan-Sayer/excel/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/Ryan-Sayer/excel/compare/v0.4.4...HEAD
+[0.4.4]: https://github.com/Ryan-Sayer/excel/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/Ryan-Sayer/excel/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/Ryan-Sayer/excel/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/Ryan-Sayer/excel/compare/v0.4.0...v0.4.1
