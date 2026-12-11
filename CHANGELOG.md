@@ -7,6 +7,14 @@ bumps the minor number).
 
 ## [Unreleased]
 
+### Changed
+
+- **The writer uses less memory:** each cell is held in 24 bytes instead of 40 until the workbook is
+  written, each distinct text is kept once (it was kept twice), compressed pieces give back the room
+  they didn't use, and the shared string table is sized up front. On a made-up 1M-cell sheet the heap
+  peak while saving fell from 81 MB to 55 MB, and writing got a little faster. The files written are
+  byte for byte the same as before.
+
 ## [0.4.3] - 2026-12-11
 
 ### Changed

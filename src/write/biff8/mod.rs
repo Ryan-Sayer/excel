@@ -106,15 +106,15 @@ pub(super) fn to_bytes(wb: &mut Workbook) -> Result<Vec<u8>> {
         Book::new(wb.sheets.iter().map(|s| s.name.as_str()).collect(), wb.names.iter().map(|(n, _, s)| (n.as_str(), *s)).collect());
     let mut compiled: Vec<Vec<Option<Vec<u8>>>> = Vec::with_capacity(wb.sheets.len());
     for (si, (ws, cs)) in wb.sheets.iter().zip(&cells).enumerate() {
-        let mut by_id: Vec<Option<Vec<u8>>> = vec![None; ws.formulas.items.len()];
+        let mut by_id: Vec<Option<Vec<u8>>> = vec![None; ws.formulas.len()];
         for c in cs {
-            if let Data::Formula { id, dynamic, .. } = c.data {
+            if let Data::Formula { id, dynamic, .. } = c.data() {
                 if dynamic {
                     return Err(refuse("a dynamic array formula", Some(&ws.name)));
                 }
                 if by_id[id as usize].is_none() {
                     let site = Site { sheet: Some(si), cell: Some((c.row, c.col)), name: "" };
-                    by_id[id as usize] = Some(formula::compile(&mut book, &ws.formulas.items[id as usize], &site, true)?);
+                    by_id[id as usize] = Some(formula::compile(&mut book, ws.formulas.get(id), &site, true)?);
                 }
             }
         }
@@ -132,12 +132,12 @@ pub(super) fn to_bytes(wb: &mut Workbook) -> Result<Vec<u8>> {
     let mut string_refs: u32 = 0;
     let mut sst_of: Vec<Vec<u32>> = Vec::with_capacity(wb.sheets.len());
     for (ws, cs) in wb.sheets.iter().zip(&cells) {
-        let mut local = vec![u32::MAX; ws.texts.items.len()];
+        let mut local = vec![u32::MAX; ws.texts.len()];
         for c in cs {
-            if let Data::Text(id) = c.data {
+            if let Data::Text(id) = c.data() {
                 string_refs += 1;
                 if local[id as usize] == u32::MAX {
-                    let text: &str = &ws.texts.items[id as usize];
+                    let text: &str = ws.texts.get(id);
                     local[id as usize] = *by_text.entry(text).or_insert_with(|| {
                         strings.push(records::units_of(text));
                         strings.len() as u32 - 1

@@ -58,9 +58,9 @@ impl Workbook {
             let cell = &sheet.cells[i];
             let date = self.styles.is_date(cell.style);
             let number = |n: f64| if date { Value::Date(n) } else { Value::Number(n) };
-            match cell.data {
+            match cell.data() {
                 Data::Number(n) => number(n),
-                Data::Text(id) => Value::Text(&sheet.texts.items[id as usize]),
+                Data::Text(id) => Value::Text(sheet.texts.get(id)),
                 Data::Rich(id) => Value::Text(&rich[id as usize]),
                 Data::Bool(b) => Value::Bool(b),
                 Data::Blank => Value::Empty,
@@ -68,7 +68,7 @@ impl Workbook {
                 Data::Formula { cached, .. } => match cached {
                     Cached::None => Value::Empty,
                     Cached::Number(n) => number(n),
-                    Cached::Text(id) => Value::Text(&sheet.results.items[id as usize]),
+                    Cached::Text(id) => Value::Text(sheet.results.get(id)),
                     Cached::Bool(b) => Value::Bool(b),
                     Cached::Error(e) => Value::Error(e),
                 },

@@ -506,12 +506,12 @@ impl Workbook {
         // One sheet's texts are distinct already, so they need no look-up.
         let one_sheet = self.sheets.len() == 1;
         for (ws, p) in self.sheets.iter().zip(prepared.iter_mut()) {
-            let mut map = vec![u32::MAX; ws.texts.items.len()];
+            let mut map = vec![u32::MAX; ws.texts.len()];
             let mut rich_map = vec![u32::MAX; ws.rich.len()];
             for c in &p.cells {
-                match c.data {
+                match c.data() {
                     Data::Text(id) if map[id as usize] == u32::MAX => {
-                        let text: &str = &ws.texts.items[id as usize];
+                        let text: &str = ws.texts.get(id);
                         map[id as usize] = if one_sheet {
                             sst.push(SstItem::Plain(text));
                             sst.len() as u32 - 1
@@ -561,7 +561,7 @@ impl Workbook {
         let mut next_block = 1usize;
         let (mut drawing_no, mut chart_no) = (0usize, 0usize);
         let mut media = drawing::Media::default();
-        let any_dynamic = prepared.iter().any(|p| p.cells.iter().any(|c| matches!(c.data, Data::Formula { dynamic: true, .. })));
+        let any_dynamic = prepared.iter().any(|p| p.cells.iter().any(|c| matches!(c.data(), Data::Formula { dynamic: true, .. })));
         for (i, (ws, p)) in self.sheets.iter().zip(prepared.iter_mut()).enumerate() {
             for t in &ws.tables {
                 table_no += 1;
@@ -704,6 +704,15 @@ impl Workbook {
 
         let mut sst_xml: Vec<u8> = Vec::new();
         if !sst.is_empty() {
+            // Sized up front (16 bytes of tags per item), so a big table isn't copied as it grows.
+            let size: usize = sst
+                .iter()
+                .map(|item| match item {
+                    SstItem::Plain(s) => s.len() + 16,
+                    SstItem::Rich(runs) => runs.iter().map(|(text, _)| text.len() + 128).sum(),
+                })
+                .sum();
+            sst_xml.reserve(size + 256);
             sst_xml.extend_from_slice(format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"{}\" uniqueCount=\"{}\">", sst.len(), sst.len()).as_bytes());
             for item in &sst {
                 match item {

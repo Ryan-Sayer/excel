@@ -80,7 +80,7 @@ fn check_supported(input: &Input<'_>) -> Result<()> {
             return Err(no("an auto filter", name));
         }
         for c in &ws.cells {
-            match c.data {
+            match c.data() {
                 Data::Rich(_) => return Err(no("rich text", name)),
                 Data::Formula { dynamic: true, .. } => return Err(no("a dynamic array formula", name)),
                 _ => {}
@@ -387,7 +387,7 @@ fn paragraphs(text: &str, out: &mut String) -> Result<()> {
 fn content(ws: &Worksheet, rec: &CellRec, kind: Kind, formulas: &mut HashMap<u32, String>) -> Result<(String, String)> {
     let mut attrs = String::new();
     let mut body = String::new();
-    let cached = match rec.data {
+    let cached = match rec.data() {
         Data::Number(n) => {
             let (a, shown) = number_attrs(kind, n);
             attrs = a;
@@ -402,7 +402,7 @@ fn content(ws: &Worksheet, rec: &CellRec, kind: Kind, formulas: &mut HashMap<u32
             let text = match formulas.get(&id) {
                 Some(t) => t.clone(),
                 None => {
-                    let t = format!("of:={}", to_openformula(&ws.formulas.items[id as usize])?);
+                    let t = format!("of:={}", to_openformula(ws.formulas.get(id))?);
                     formulas.insert(id, t.clone());
                     t
                 }
@@ -419,9 +419,9 @@ fn content(ws: &Worksheet, rec: &CellRec, kind: Kind, formulas: &mut HashMap<u32
             let _ = write!(body, "<text:p>{shown}</text:p>");
         }
         Cached::Text(id) => {
-            let text = match rec.data {
-                Data::Text(_) => &ws.texts.items[id as usize],
-                _ => &ws.results.items[id as usize],
+            let text = match rec.data() {
+                Data::Text(_) => ws.texts.get(id),
+                _ => ws.results.get(id),
             };
             attrs.push_str(" office:value-type=\"string\"");
             if !text.is_empty() {
@@ -469,7 +469,7 @@ fn write_sheet(book: &mut Book<'_>, ws: &Worksheet, out: &mut String) -> Result<
         cells = kept;
     }
     // A blank cell with the default look says nothing.
-    cells.retain(|c| !(matches!(c.data, Data::Blank) && c.style == 0));
+    cells.retain(|c| !(matches!(c.data(), Data::Blank) && c.style == 0));
 
     let mut last_style = u32::MAX;
     for c in &cells {
