@@ -555,6 +555,37 @@ fn reversed_dimension() {
 }
 
 #[test]
+// Not from calamine: the declared dimension is only a hint. A small sheet is read straight into a grid
+// over it, so one that is too small, too big, or missing must still give the cells actually there.
+fn wrong_dimension_is_only_a_hint() {
+    let sheet = |dim: &str| {
+        let mut p = parts("");
+        set(
+            &mut p,
+            "xl/worksheets/sheet1.xml",
+            format!(
+                r#"<worksheet xmlns="{MAIN}">{dim}<sheetData><row r="2"><c r="B2"><v>1</v></c><c r="C2" t="inlineStr"><is><t>x</t></is></c></row><row r="5"><c r="E5" t="b"><v>1</v></c></row></sheetData></worksheet>"#
+            ),
+        );
+        open(&p)
+    };
+    for dim in [r#"<dimension ref="B2:C2"/>"#, r#"<dimension ref="A1:Z99"/>"#, r#"<dimension ref="B2:E5"/>"#, ""] {
+        let book = sheet(dim);
+        let range = book.range("Sheet1").unwrap();
+        assert_eq!(range.area(), Some(Area::parse("B2:E5").unwrap()), "{dim}");
+        assert_eq!(range.get(1, 1), Value::Number(1.0), "{dim}");
+        assert_eq!(range.get(1, 2), Value::Text("x"), "{dim}");
+        assert_eq!(range.get(4, 4), Value::Bool(true), "{dim}");
+        assert_eq!(range.get(0, 0), Value::Empty, "{dim}");
+        let part = book.range_in("Sheet1", Area::parse("C1:E3").unwrap()).unwrap();
+        assert_eq!(part.area(), Some(Area::parse("C1:E3").unwrap()), "{dim}");
+        assert_eq!(part.get(1, 2), Value::Text("x"), "{dim}");
+        assert_eq!(part.get(1, 1), Value::Empty, "{dim}");
+        assert_eq!(part.get(4, 4), Value::Empty, "{dim}");
+    }
+}
+
+#[test]
 // calamine#709, #694: crafted cell and row references must not overflow
 fn crafted_references_do_not_overflow() {
     let book = simple(

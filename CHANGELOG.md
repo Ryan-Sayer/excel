@@ -7,6 +7,13 @@ bumps the minor number).
 
 ## [Unreleased]
 
+### Changed
+
+- **Reading a whole sheet on one thread** (`.xlsb`, small `.xlsx` sheets, `range_in`) fills the grid
+  directly when the area is known after the first row (the clip, or the area the sheet declares),
+  instead of listing every cell first, and keeps shared strings as references into the workbook's
+  table instead of copying their text. A wrong declared area is still only a hint.
+
 ## [0.4.2] - 2026-12-11
 
 ### Added

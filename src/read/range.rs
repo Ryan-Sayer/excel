@@ -64,6 +64,96 @@ struct Chunk {
 
 const CHUNK_BYTES: usize = 2 << 20;
 
+/// The most cells a grid is made for up front from the area a sheet declares. A file that declares
+/// more (or lies about its size) is read into a list first, as before, so a wrong declaration can't
+/// ask for a huge grid.
+const GRID_UP_FRONT: usize = 1 << 22;
+
+/// A grid filled while reading, for a sheet whose area is known before its cells (a clip, or the
+/// area an `.xlsb` or `.xlsx` declares). Saves building a list of every cell first.
+struct Grid<'wb> {
+    workbook: &'wb Workbook,
+    area: Area,
+    slots: Vec<Slot>,
+    styles: Vec<u32>,
+    text: String,
+    /// The smallest area holding every cell put in so far.
+    used: Option<Area>,
+}
+
+impl<'wb> Grid<'wb> {
+    /// A grid over `area` holding the cells already listed in `chunk` (which it takes), or `None` when
+    /// the area is too big to make up front or a listed cell falls outside it.
+    fn from_chunk(workbook: &'wb Workbook, area: Area, chunk: &mut Chunk) -> Option<Self> {
+        let n = area.height() as usize * area.width() as usize;
+        if n > GRID_UP_FRONT || chunk.cells.iter().any(|f| !area.contains(f.row, f.col)) {
+            return None;
+        }
+        let mut grid =
+            Grid { workbook, area, slots: vec![Slot::Empty; n], styles: vec![0; n], text: std::mem::take(&mut chunk.text), used: None };
+        for f in chunk.cells.drain(..) {
+            grid.set(f.row, f.col, f.style, f.slot);
+        }
+        Some(grid)
+    }
+
+    fn set(&mut self, row: u32, col: u16, style: u32, slot: Slot) {
+        let a = self.area;
+        let i = (row - a.first_row) as usize * a.width() as usize + (col - a.first_col) as usize;
+        self.slots[i] = slot;
+        self.styles[i] = style;
+        self.used = Some(match self.used {
+            None => Area::new(row, col, row, col),
+            Some(u) => Area::new(u.first_row.min(row), u.first_col.min(col), u.last_row.max(row), u.last_col.max(col)),
+        });
+    }
+
+    /// Puts a cell in; false (and nothing changed) when it falls outside the grid.
+    fn put(&mut self, row: u32, col: u16, style: u32, slot: Slot, row_text: &str) -> bool {
+        if !self.area.contains(row, col) {
+            return false;
+        }
+        let slot = keep(slot, row_text, &mut self.text);
+        self.set(row, col, style, slot);
+        true
+    }
+
+    /// Moves every cell back into a list, for when a cell turns up outside the grid.
+    fn into_chunk(self, chunk: &mut Chunk) {
+        let a = self.area;
+        let w = a.width() as usize;
+        chunk.text = self.text;
+        for (i, slot) in self.slots.into_iter().enumerate() {
+            if slot != Slot::Empty {
+                let (row, col) = (a.first_row + (i / w) as u32, a.first_col + (i % w) as u16);
+                chunk.cells.push(Found { row, col, style: self.styles[i], slot });
+            }
+        }
+    }
+
+    /// The range: over the clip when there is one, otherwise cut down to the cells found (a sheet may
+    /// declare a bigger area than it fills).
+    fn finish(self, clipped: bool) -> Range<'wb> {
+        let target = if clipped { Some(self.area) } else { self.used };
+        let (slots, styles) = match target {
+            Some(t) if t == self.area => (self.slots, self.styles),
+            None => (Vec::new(), Vec::new()),
+            Some(t) => {
+                let (w, tw) = (self.area.width() as usize, t.width() as usize);
+                let mut slots = Vec::with_capacity(t.height() as usize * tw);
+                let mut styles = Vec::with_capacity(t.height() as usize * tw);
+                for r in t.first_row..=t.last_row {
+                    let from = (r - self.area.first_row) as usize * w + (t.first_col - self.area.first_col) as usize;
+                    slots.extend_from_slice(&self.slots[from..from + tw]);
+                    styles.extend_from_slice(&self.styles[from..from + tw]);
+                }
+                (slots, styles)
+            }
+        };
+        Range { workbook: self.workbook, area: target, slots, styles, text: self.text, formulas: None }
+    }
+}
+
 fn keep(slot: Slot, row_text: &str, text: &mut String) -> Slot {
     match slot {
         Slot::Inline(s, l) => {
@@ -90,12 +180,12 @@ impl<'wb> Range<'wb> {
         let chunks = usize::try_from(size / CHUNK_BYTES as u64).unwrap_or(usize::MAX).saturating_add(1);
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16).min(chunks);
         if formulas || threads < 2 || workbook.is_xls() || workbook.xlsb.is_some() {
-            return Self::read_serial(rows, clip);
+            return Self::read_serial(rows, clip, formulas);
         }
         match Self::read_parallel(rows, clip, threads)? {
             Some(range) => Ok(range),
             // Some row had no number, so rows must be counted in order.
-            None => Self::read_serial(workbook.rows_of_part(part)?, clip),
+            None => Self::read_serial(workbook.rows_of_part(part)?, clip, false),
         }
     }
 
@@ -163,9 +253,13 @@ impl<'wb> Range<'wb> {
         Ok(range)
     }
 
-    fn read_serial(mut rows: Rows<'wb>, clip: Option<Area>) -> Result<Self> {
+    fn read_serial(mut rows: Rows<'wb>, clip: Option<Area>, formulas: bool) -> Result<Self> {
         let workbook = rows.workbook_ref();
         let mut chunk = Chunk::default();
+        // Once the first row is read the area is known (the clip, or the area the sheet declares):
+        // cells then go straight into the grid instead of a list first. Never with formulas.
+        let mut decided = formulas;
+        let mut grid: Option<Grid> = None;
         while let Some(row) = rows.next_row()? {
             if let Some(a) = clip {
                 if row.index < a.first_row {
@@ -175,26 +269,54 @@ impl<'wb> Range<'wb> {
                     break;
                 }
             }
-            for cell in row.cells() {
-                if clip.is_some_and(|a| !a.contains(row.index, cell.col)) {
-                    continue;
-                }
-                let slot = match cell.value {
-                    Value::Empty if cell.formula.is_none() => continue,
-                    Value::Empty => Slot::Empty,
-                    Value::Number(n) => Slot::Number(n),
-                    Value::Date(n) => Slot::Date(n),
-                    Value::Bool(b) => Slot::Bool(b),
-                    Value::Error(e) => Slot::Error(e),
-                    Value::Text(t) => {
-                        let start = chunk.text.len() as u32;
-                        chunk.text.push_str(t);
-                        Slot::Inline(start, t.len() as u32)
+            if !formulas {
+                // Without formulas the cells go in as the reader holds them: shared strings stay
+                // references into the workbook's table (no copy, and callers can tell repeats apart by
+                // `string_id`), and only text kept beside the row is copied.
+                let (cells, row_text) = row.raw();
+                for c in cells {
+                    if c.slot == Slot::Empty || clip.is_some_and(|a| !a.contains(row.index, c.col)) {
+                        continue;
                     }
-                };
-                chunk.cells.push(Found { row: row.index, col: cell.col, style: cell.style, slot });
-                chunk.formulas.push(cell.formula.map(Box::from));
+                    if let Some(g) = grid.as_mut() {
+                        if g.put(row.index, c.col, c.style, c.slot, row_text) {
+                            continue;
+                        }
+                        // The sheet declared too small an area: carry on with a list.
+                        grid.take().expect("just used").into_chunk(&mut chunk);
+                    }
+                    let slot = keep(c.slot, row_text, &mut chunk.text);
+                    chunk.cells.push(Found { row: row.index, col: c.col, style: c.style, slot });
+                }
+            } else {
+                for cell in row.cells() {
+                    if clip.is_some_and(|a| !a.contains(row.index, cell.col)) {
+                        continue;
+                    }
+                    let slot = match cell.value {
+                        Value::Empty if cell.formula.is_none() => continue,
+                        Value::Empty => Slot::Empty,
+                        Value::Number(n) => Slot::Number(n),
+                        Value::Date(n) => Slot::Date(n),
+                        Value::Bool(b) => Slot::Bool(b),
+                        Value::Error(e) => Slot::Error(e),
+                        Value::Text(t) => {
+                            let start = chunk.text.len() as u32;
+                            chunk.text.push_str(t);
+                            Slot::Inline(start, t.len() as u32)
+                        }
+                    };
+                    chunk.cells.push(Found { row: row.index, col: cell.col, style: cell.style, slot });
+                    chunk.formulas.push(cell.formula.map(Box::from));
+                }
             }
+            if !decided {
+                decided = true;
+                grid = clip.or(rows.dimension()).and_then(|a| Grid::from_chunk(workbook, a, &mut chunk));
+            }
+        }
+        if let Some(g) = grid {
+            return Ok(g.finish(clip.is_some()));
         }
         Self::assemble(workbook, vec![chunk], clip)
     }
