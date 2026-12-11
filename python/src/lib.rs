@@ -531,7 +531,16 @@ impl Workbook {
     fn iter_rows(&self, sheet: Option<&Bound<'_, PyAny>>) -> R<RowIter> {
         let name = sheet_name(&self.inner, sheet)?;
         let rows = RowsCell::try_new(Arc::clone(&self.inner), |book| book.rows(&name)).py_err()?;
-        Ok(RowIter { state: Mutex::new(IterState { rows, next: 0, pending: None, done: false, shows: Vec::new(), days: std::collections::HashMap::new() }) })
+        Ok(RowIter {
+            state: Mutex::new(IterState {
+                rows,
+                next: 0,
+                pending: None,
+                done: false,
+                shows: Vec::new(),
+                days: std::collections::HashMap::new(),
+            }),
+        })
     }
 
     /// The tables (Insert › Table) in the workbook, as dicts: `name`, `sheet`, `area` (such as
