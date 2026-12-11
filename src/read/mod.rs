@@ -171,6 +171,23 @@ pub(crate) fn format_number(n: f64) -> String {
     if (1e-6..1e16).contains(&a) { format!("{n}") } else { format!("{n:E}") }
 }
 
+/// Appends [`format_number`]'s text for `n` without allocating.
+pub(crate) fn push_number(out: &mut Vec<u8>, n: f64) {
+    use std::io::Write;
+    let a = n.abs();
+    // Whole numbers below 2^53 are exact, so their shortest form is just their digits.
+    if a < 9_007_199_254_740_992.0 && n.fract() == 0.0 {
+        if n < 0.0 {
+            out.push(b'-');
+        }
+        crate::cell::push_u64(out, a as u64);
+    } else if (1e-6..1e16).contains(&a) {
+        let _ = write!(out, "{n}");
+    } else {
+        let _ = write!(out, "{n:E}");
+    }
+}
+
 /// A table (Insert › Table) as the file defines it, from [`Workbook::tables`], [`Workbook::table`] or
 /// [`Editor::tables`](crate::Editor::tables).
 ///

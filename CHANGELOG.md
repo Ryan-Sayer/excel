@@ -13,6 +13,11 @@ bumps the minor number).
   directly when the area is known after the first row (the clip, or the area the sheet declares),
   instead of listing every cell first, and keeps shared strings as references into the workbook's
   table instead of copying their text. A wrong declared area is still only a hint.
+- **Faster `.xlsx` writing, smaller files:** a cell that follows straight on from the one before it
+  is written without its `r` address (it is optional, and readers count on from the last cell), so
+  sheet XML is about a third smaller and compresses much better. Numbers are written without an
+  allocation each, and text is looked up with a faster hash (`foldhash`). Cells after a gap, and the
+  first cell of a row that doesn't start in column A, still carry their address.
 
 ## [0.4.2] - 2026-12-11
 

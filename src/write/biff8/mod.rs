@@ -11,8 +11,6 @@ mod records;
 mod sheet;
 mod styles;
 
-use std::collections::HashMap;
-
 use super::Workbook;
 use crate::error::{Error, Result};
 use crate::write::sheet::{CellRec, Data};
@@ -130,7 +128,7 @@ pub(super) fn to_bytes(wb: &mut Workbook) -> Result<Vec<u8>> {
 
     // Shared strings, in order of first use.
     let mut strings: Vec<(Vec<u16>, bool)> = Vec::new();
-    let mut by_text: HashMap<&str, u32> = HashMap::new();
+    let mut by_text: foldhash::HashMap<&str, u32> = foldhash::HashMap::default();
     let mut string_refs: u32 = 0;
     let mut sst_of: Vec<Vec<u32>> = Vec::with_capacity(wb.sheets.len());
     for (ws, cs) in wb.sheets.iter().zip(&cells) {

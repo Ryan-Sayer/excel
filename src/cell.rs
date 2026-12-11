@@ -63,8 +63,12 @@ pub(crate) fn push_cell_name(out: &mut Vec<u8>, row: u32, col: u16) {
     push_u32(out, row + 1);
 }
 
-pub(crate) fn push_u32(out: &mut Vec<u8>, mut n: u32) {
-    let mut buf = [0u8; 10];
+pub(crate) fn push_u32(out: &mut Vec<u8>, n: u32) {
+    push_u64(out, n.into());
+}
+
+pub(crate) fn push_u64(out: &mut Vec<u8>, mut n: u64) {
+    let mut buf = [0u8; 20];
     let mut i = buf.len();
     loop {
         i -= 1;
