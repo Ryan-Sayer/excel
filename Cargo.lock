@@ -375,6 +375,7 @@ dependencies = [
  "flate2",
  "foldhash",
  "getrandom",
+ "hashbrown",
  "hmac",
  "md-5",
  "memchr",

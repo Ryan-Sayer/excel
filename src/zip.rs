@@ -296,6 +296,10 @@ fn deflate(input: &[u8], level: u32, last: bool) -> Vec<u8> {
         let status = c.compress_vec(&input[done_in..], &mut out, flush).expect("deflate never fails on valid input");
         let all_in = c.total_in() as usize == input.len();
         if (last && status == Status::StreamEnd) || (!last && all_in && out.len() < out.capacity()) {
+            // Pieces are kept until the package is written; give back the room they didn't use.
+            if out.capacity() - out.len() > out.len() / 8 {
+                out.shrink_to_fit();
+            }
             return out;
         }
         out.reserve(out.capacity().max(1 << 14));

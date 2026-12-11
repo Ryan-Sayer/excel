@@ -272,7 +272,7 @@ fn write_cell(out: &mut Vec<u8>, inp: &Input<'_>, c: &CellRec) -> Result<()> {
     head.extend_from_slice(&(c.row as u16).to_le_bytes());
     head.extend_from_slice(&c.col.to_le_bytes());
     head.extend_from_slice(&(FIRST_XF as u16 + c.style as u16).to_le_bytes());
-    match c.data {
+    match c.data() {
         Data::Number(v) => match rk(v) {
             Some(r) => {
                 head.extend_from_slice(&r.to_le_bytes());
@@ -303,7 +303,7 @@ fn write_cell(out: &mut Vec<u8>, inp: &Input<'_>, c: &CellRec) -> Result<()> {
                 Cached::None => ((0.0f64).to_le_bytes(), 0x0001),
                 Cached::Number(v) => (v.to_le_bytes(), 0),
                 Cached::Text(t) => {
-                    text = Some(&inp.ws.results.items[t as usize]);
+                    text = Some(inp.ws.results.get(t));
                     ([0, 0, 0, 0, 0, 0, 0xFF, 0xFF], 0)
                 }
                 Cached::Bool(b) => ([1, 0, u8::from(b), 0, 0, 0, 0xFF, 0xFF], 0),

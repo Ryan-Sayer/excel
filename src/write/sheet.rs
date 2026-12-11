@@ -12,23 +12,46 @@ use crate::error::{Error, Result};
 use crate::escape::{escape_attr_into, escape_into, escape_plain_into};
 use crate::read::{format_number, push_number};
 
-/// Text kept once per sheet, however many cells repeat it.
+/// Text kept once per sheet, however many cells repeat it: every distinct text once, end to end in
+/// one buffer, found again through a table of ids.
 #[derive(Default)]
 pub(crate) struct Interner {
-    pub items: Vec<Box<str>>,
-    map: foldhash::HashMap<Box<str>, u32>,
+    text: String,
+    /// Where each item ends in `text` (it starts where the one before ends).
+    ends: Vec<usize>,
+    table: hashbrown::HashTable<u32>,
+    hasher: foldhash::fast::RandomState,
 }
 
 impl Interner {
     pub fn id(&mut self, text: &str) -> u32 {
-        if let Some(&id) = self.map.get(text) {
+        use std::hash::BuildHasher;
+        let hash = self.hasher.hash_one(text);
+        let Interner { text: all, ends, table, hasher } = self;
+        let item = |id: u32| {
+            let id = id as usize;
+            &all[if id == 0 { 0 } else { ends[id - 1] }..ends[id]]
+        };
+        if let Some(&id) = table.find(hash, |&id| item(id) == text) {
             return id;
         }
-        let id = self.items.len() as u32;
-        let boxed: Box<str> = text.into();
-        self.items.push(boxed.clone());
-        self.map.insert(boxed, id);
+        let id = ends.len() as u32;
+        table.insert_unique(hash, id, |&id| hasher.hash_one(item(id)));
+        all.push_str(text);
+        ends.push(all.len());
         id
+    }
+
+    /// The text with this id.
+    #[inline]
+    pub fn get(&self, id: u32) -> &str {
+        let id = id as usize;
+        &self.text[if id == 0 { 0 } else { self.ends[id - 1] }..self.ends[id]]
+    }
+
+    /// How many distinct texts there are.
+    pub fn len(&self) -> usize {
+        self.ends.len()
     }
 }
 
@@ -58,12 +81,86 @@ pub(crate) enum Data {
     },
 }
 
+/// One written cell, packed into 24 bytes (a sheet holds one per cell until it is written out).
+/// [`data`](CellRec::data) gives its value back as a [`Data`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CellRec {
+    /// The number's bits, the text or rich-text id, the boolean, the error code, or a formula's
+    /// cached result (whose kind is in `flags`).
+    bits: u64,
     pub row: u32,
-    pub col: u16,
     pub style: u32,
-    pub data: Data,
+    /// A formula's id.
+    aux: u32,
+    pub col: u16,
+    kind: u8,
+    /// A formula's cached-result kind (low three bits) and whether it is dynamic (`DYNAMIC`).
+    flags: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<CellRec>() == 24);
+
+const NUMBER: u8 = 0;
+const TEXT: u8 = 1;
+const RICH: u8 = 2;
+const BOOL: u8 = 3;
+const BLANK: u8 = 4;
+const ERROR: u8 = 5;
+const FORMULA: u8 = 6;
+const DYNAMIC: u8 = 8;
+
+impl CellRec {
+    pub(crate) fn new(row: u32, col: u16, style: u32, data: Data) -> Self {
+        let mut c = CellRec { bits: 0, row, style, aux: 0, col, kind: 0, flags: 0 };
+        c.set_data(data);
+        c
+    }
+
+    pub(crate) fn set_data(&mut self, data: Data) {
+        let (kind, bits, aux, flags) = match data {
+            Data::Number(n) => (NUMBER, n.to_bits(), 0, 0),
+            Data::Text(id) => (TEXT, id.into(), 0, 0),
+            Data::Rich(id) => (RICH, id.into(), 0, 0),
+            Data::Bool(b) => (BOOL, b.into(), 0, 0),
+            Data::Blank => (BLANK, 0, 0, 0),
+            Data::Error(e) => (ERROR, e as u64, 0, 0),
+            Data::Formula { id, cached, dynamic } => {
+                let (k, bits) = match cached {
+                    Cached::None => (0, 0),
+                    Cached::Number(n) => (1, n.to_bits()),
+                    Cached::Text(t) => (2, t.into()),
+                    Cached::Bool(b) => (3, b.into()),
+                    Cached::Error(e) => (4, e as u64),
+                };
+                (FORMULA, bits, id, k | if dynamic { DYNAMIC } else { 0 })
+            }
+        };
+        (self.kind, self.bits, self.aux, self.flags) = (kind, bits, aux, flags);
+    }
+
+    #[inline]
+    pub(crate) fn data(&self) -> Data {
+        let error = |bits: u64| CellError::ALL[bits as usize];
+        match self.kind {
+            NUMBER => Data::Number(f64::from_bits(self.bits)),
+            TEXT => Data::Text(self.bits as u32),
+            RICH => Data::Rich(self.bits as u32),
+            BOOL => Data::Bool(self.bits != 0),
+            BLANK => Data::Blank,
+            ERROR => Data::Error(error(self.bits)),
+            _ => Data::Formula {
+                id: self.aux,
+                cached: match self.flags & 7 {
+                    0 => Cached::None,
+                    1 => Cached::Number(f64::from_bits(self.bits)),
+                    2 => Cached::Text(self.bits as u32),
+                    3 => Cached::Bool(self.bits != 0),
+                    _ => Cached::Error(error(self.bits)),
+                },
+                dynamic: self.flags & DYNAMIC != 0,
+            },
+        }
+    }
 }
 
 /// A value to write into a cell with [`Worksheet::write`]. Numbers, text, booleans and `Option` of
@@ -591,7 +688,7 @@ impl Worksheet {
 
     pub(crate) fn push(&mut self, row: u32, col: u16, style: Option<FormatId>, data: Data) -> Result<()> {
         check(row, col)?;
-        self.cells.push(CellRec { row, col, style: style.map_or(0, |f| f.0), data });
+        self.cells.push(CellRec::new(row, col, style.map_or(0, |f| f.0), data));
         Ok(())
     }
 
@@ -1114,17 +1211,17 @@ impl Worksheet {
             for (i, c) in t.columns.iter().enumerate() {
                 let col = t.area.first_col + i as u16;
                 let id = self.texts.id(&c.header);
-                self.cells.push(CellRec { row: t.area.first_row, col, style: 0, data: Data::Text(id) });
+                self.cells.push(CellRec::new(t.area.first_row, col, 0, Data::Text(id)));
                 if let Some(f) = &c.formula {
                     let fid = self.formulas.id(f);
                     for row in t.area.first_row + 1..=t.area.last_row {
                         if !written.contains(&(row, col)) {
-                            self.cells.push(CellRec {
+                            self.cells.push(CellRec::new(
                                 row,
                                 col,
-                                style: c.format.map_or(0, |f| f.0),
-                                data: Data::Formula { id: fid, cached: Cached::None, dynamic: false },
-                            });
+                                c.format.map_or(0, |f| f.0),
+                                Data::Formula { id: fid, cached: Cached::None, dynamic: false },
+                            ));
                         }
                     }
                 }
@@ -1147,15 +1244,14 @@ impl Worksheet {
         let mut translated: HashMap<(u32, Option<usize>), usize> = HashMap::new();
         let mut list: Vec<(String, bool)> = Vec::new();
         for c in cells.iter_mut() {
-            if let Data::Formula { id, dynamic, .. } = &mut c.data {
+            if let Data::Formula { id, cached, dynamic } = c.data() {
                 let table = tables.iter().position(|t| t.area.contains(c.row, c.col));
-                let slot = *translated.entry((*id, table)).or_insert_with(|| {
-                    let t = crate::formula::to_file(&self.formulas.items[*id as usize], table.map(|i| tables[i].name.as_str()));
+                let slot = *translated.entry((id, table)).or_insert_with(|| {
+                    let t = crate::formula::to_file(self.formulas.get(id), table.map(|i| tables[i].name.as_str()));
                     list.push((t.text, t.dynamic));
                     list.len() - 1
                 });
-                *dynamic |= list[slot].1;
-                *id = slot as u32;
+                c.set_data(Data::Formula { id: slot as u32, cached, dynamic: dynamic | list[slot].1 });
             }
         }
         // Shared formulas: runs down a column of the same formula with no relative reference.
@@ -1168,7 +1264,7 @@ impl Worksheet {
             let mut runs: Vec<(usize, u32, u16, u32)> = Vec::new(); // (master index, first row, col, last row)
             let mut members: HashMap<usize, Vec<usize>> = HashMap::new();
             for (i, c) in cells.iter().enumerate() {
-                let fid = match c.data {
+                let fid = match c.data() {
                     Data::Formula { id, dynamic: false, .. } if shareable[id as usize] => Some(id),
                     _ => None,
                 };
@@ -1223,7 +1319,7 @@ pub(crate) fn render_rows(
     range: std::ops::Range<usize>,
     mut empty: &[u32],
 ) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::with_capacity(range.len() * 48);
+    let mut out: Vec<u8> = Vec::with_capacity(range.len() * 32);
     let mut i = range.start;
     while i < range.end {
         let row = p.cells[i].row;
@@ -1294,7 +1390,7 @@ fn render_cell(out: &mut Vec<u8>, p: &Prepared, results: &Interner, i: usize, ad
         push_u32(out, c.style);
         out.push(b'"');
     }
-    match c.data {
+    match c.data() {
         Data::Number(n) => {
             out.extend_from_slice(b"><v>");
             push_number(out, n);
@@ -1369,7 +1465,7 @@ fn render_cell(out: &mut Vec<u8>, p: &Prepared, results: &Interner, i: usize, ad
                 }
                 Cached::Text(t) => {
                     out.extend_from_slice(b"<v>");
-                    escape_into(out, &results.items[t as usize]);
+                    escape_into(out, results.get(t));
                     out.extend_from_slice(b"</v>");
                 }
                 Cached::Bool(b) => out.extend_from_slice(if b { b"<v>1</v>" } else { b"<v>0</v>" }),
