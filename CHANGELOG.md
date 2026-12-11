@@ -7,6 +7,8 @@ bumps the minor number).
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-11
+
 ### Changed
 
 - **Reading a whole sheet on one thread** (`.xlsb`, small `.xlsx` sheets, `range_in`) fills the grid
@@ -306,7 +308,8 @@ First release, published as `excel`.
   module; the `cell` module and `Area`; `is_open_in_excel`.
 - Dual licence, MIT or Apache-2.0.
 
-[Unreleased]: https://github.com/Ryan-Sayer/excel/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/Ryan-Sayer/excel/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/Ryan-Sayer/excel/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/Ryan-Sayer/excel/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/Ryan-Sayer/excel/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Ryan-Sayer/excel/compare/v0.3.0...v0.4.0
