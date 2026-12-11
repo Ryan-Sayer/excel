@@ -165,6 +165,84 @@ def test_editor_refuses_bad_edits():
         ed.set_cell("Data", 0, 0, excel_rs.CellError("#N/A"))
 
 
+def lookup_book() -> bytes:
+    w = excel_rs.Writer()
+    led = w.add_sheet("Ledger")
+    led.write_row(0, 0, ["Client", "Insurer"])
+    led.write_row(1, 0, ["Client One", "Example Mutual"])
+    led.add_table("A1:B2", name="Ledger", columns=["Client", "Insurer"])
+    led.data_validation("D2:D9", whole=(">", 0))
+    lists = w.add_sheet("Lists")
+    lists.write_column(0, 0, ["Insurer", "Example Mutual", "Sample Assurance"])
+    lists.write_row(0, 2, ["Agency", None, "agency"])
+    w.define_name("Zone", "=Lists!$C$2:$C$9")
+    return w.to_bytes()
+
+
+def test_editor_adds_tables_names_and_dropdowns(tmp_path):
+    ed = excel_rs.edit(lookup_book())
+    assert [n["name"] for n in ed.defined_names] == ["Zone"]
+    ed.add_table("Lists", "Insurers", "A1:A3")
+    ed.add_table("Lists", "Agencies", "C1:E2", style="TableStyleLight9", filter=False)
+    ed.define_name("InsurerList", "=Insurers[Insurer]")
+    ed.define_name("Local", "=Lists!$A$1", sheet="Lists")
+    ed.remove_name("Zone")
+    ed.add_data_validation(
+        "Ledger", "B2:B2", list_from="=InsurerList", error_style="warning", error_title="Unknown insurer", error="Pick one"
+    )
+    ed.add_data_validation("Ledger", "C2:C9", list_of=["Open", "Closed"], allow_blank=False, prompt="Status")
+    ed.append("Ledger", {"Client": "Client Two", "Insurer": "Sample Assurance"})
+    ed.set_at("Ledger", "H20", "far away")
+    path = tmp_path / "lookup.xlsx"
+    ed.save(path)
+
+    book = excel_rs.open(path)
+    tables = {t["name"]: t for t in book.tables()}
+    assert tables["Insurers"]["area"] == "A1:A3" and tables["Insurers"]["columns"] == ["Insurer"]
+    assert tables["Agencies"]["columns"] == ["Agency", "Column2", "agency2"]
+    assert tables["Ledger"]["area"] == "A1:B3"
+    assert [(n["name"], n["refers_to"], n["sheet"]) for n in book.defined_names] == [
+        ("InsurerList", "Insurers[Insurer]", None),
+        ("Local", "Lists!$A$1", 1),
+    ]
+    rules = book.data_validations("Ledger")
+    assert [(r["type"], r["sqref"]) for r in rules] == [("whole", "D2:D9"), ("list", "B2:B3"), ("list", "C2:C9")]
+    assert rules[0]["operator"] == "greaterThan"
+    assert (rules[1]["formula1"], rules[1]["error_style"], rules[1]["error_title"], rules[1]["error"]) == (
+        "InsurerList", "warning", "Unknown insurer", "Pick one",
+    )
+    assert rules[2]["formula1"] == '"Open,Closed"' and rules[2]["allow_blank"] is False and rules[2]["prompt"] == "Status"
+    assert book.read("Ledger")[19][7] == "far away"
+    assert book.read("Lists")[0][3] == "Column2"
+
+    openpyxl = pytest.importorskip("openpyxl")
+    wb = openpyxl.load_workbook(path)
+    assert set(wb["Lists"].tables) == {"Insurers", "Agencies"}
+    assert "InsurerList" in wb.defined_names
+    assert len(wb["Ledger"].data_validations.dataValidation) == 3
+
+
+def test_editor_refuses_clashing_tables_and_names():
+    ed = excel_rs.edit(lookup_book())
+    with pytest.raises(excel_rs.ExcelError):
+        ed.add_table("Lists", "ledger", "A1:A3")  # a table has that name
+    with pytest.raises(excel_rs.ExcelError):
+        ed.add_table("Lists", "zone", "A1:A3")  # a defined name has that name
+    with pytest.raises(excel_rs.ExcelError):
+        ed.add_table("Ledger", "Other", "B2:C4")  # overlaps the ledger
+    with pytest.raises(excel_rs.ExcelError):
+        ed.add_table("Lists", "Other", "A1:B3", columns=["One"])
+    with pytest.raises(excel_rs.ExcelError):
+        ed.define_name("Bad Name", "=A1")
+    with pytest.raises(excel_rs.ExcelError):
+        ed.remove_name("Missing")
+    with pytest.raises(ValueError):
+        ed.add_data_validation("Ledger", "B2:B9")
+    with pytest.raises(ValueError):
+        ed.add_data_validation("Ledger", "B2:B9", list_of=["a"], error_style="loud")
+    assert excel_rs.open(lookup_book()).data_validations(0)[0]["type"] == "whole"
+
+
 def test_editor_with_password(tmp_path):
     w = excel_rs.Writer()
     w.add_sheet("S").write(0, 0, "secret")

@@ -56,6 +56,7 @@ pub use image::{Image, ImageFormat};
 pub use page::Paper;
 pub(crate) use sheet::{Cached, CellRec, Data};
 pub use sheet::{CellValue, DataValidation, Rule, Table, TableColumn, Worksheet};
+pub(crate) use sheet::{overlaps, valid_table_name};
 
 use crate::error::{Error, Result};
 use crate::escape::{escape, escape_into};
@@ -789,7 +790,7 @@ fn rels_xml(inner: &str) -> Vec<u8> {
     format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{inner}</Relationships>").into_bytes()
 }
 
-fn table_xml(t: &Table, id: usize, dxfs: &[Option<u32>]) -> Vec<u8> {
+pub(crate) fn table_xml(t: &Table, id: usize, dxfs: &[Option<u32>]) -> Vec<u8> {
     let area = t.area.name();
     let mut x = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<table xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" id=\"{id}\" name=\"{n}\" displayName=\"{n}\" ref=\"{area}\" totalsRowShown=\"0\">",

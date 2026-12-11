@@ -146,11 +146,11 @@ pub use cell_error::{CellError, ParseCellErrorError};
 #[cfg(feature = "encryption")]
 pub use crypto::{decrypt, encrypt};
 pub use csv::{CsvEncoding, CsvOptions, CsvQuoting, CsvWriteOptions, DateFormat, LineEnding};
-pub use edit::{Editor, NewValue, TableAppend};
+pub use edit::{Editor, NewTable, NewValue, TableAppend};
 pub use error::{Error, Result};
 pub use file_format::FileFormat;
 pub use package::{DefinedName, SheetInfo, SheetKind, Visibility};
-pub use read::{Cell, Range, Row, Rows, Table, TableColumn, Value, Workbook};
+pub use read::{Cell, Range, Row, Rows, Table, TableColumn, Validation, Value, Workbook};
 
 /// True when Excel has the file open on this computer or through OneDrive.
 ///

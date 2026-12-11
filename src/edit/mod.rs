@@ -1,5 +1,5 @@
-//! Changing an existing workbook in place: [`Editor`] appends rows to tables and sets cells, and
-//! keeps everything else in the file as it was. See the [guide chapter on editing](crate::guide::editing).
+//! Changing an existing workbook in place: [`Editor`] appends rows to tables, sets cells, adds
+//! tables, defined names and data validations, and keeps everything else in the file as it was. See the [guide chapter on editing](crate::guide::editing).
 //!
 //! Only the parts that change are rewritten, and within a sheet only the rows that change: every
 //! other byte (styles, pivot caches, macros, images, extensions this crate knows nothing about) is
@@ -15,10 +15,16 @@ use memchr::memmem;
 use crate::cell::{Area, MAX_COL, MAX_ROW, push_cell_name, push_u32};
 use crate::error::{Error, Result};
 use crate::escape::{escape_into, escape_plain_into};
-use crate::package::{WorkbookPart, read_rels, read_workbook};
-use crate::read::{Table, format_number, parse_table};
+use crate::package::{DefinedName, SheetInfo, WorkbookPart, read_rels, read_workbook};
+use crate::read::{SharedStrings, Table, TableColumn, format_number, parse_table};
+use crate::write::DataValidation;
 use crate::xml::{Event, Reader, local};
 use crate::zip::{Archive, Item, NewPart, write_package};
+
+mod structure;
+use structure::NameEdit;
+
+const TABLE_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml";
 
 /// A value to put in a cell when editing, for [`Editor::set_cell`] and [`TableAppend::set`].
 ///
@@ -131,6 +137,67 @@ impl TableAppend {
     }
 }
 
+/// A new Excel table over cells already on a sheet, for [`Editor::add_table`].
+///
+/// The table's first row is its header row. Its column names come from the cells there, as Excel
+/// does it (an empty heading becomes `Column1`, `Column2`…, and a repeated one gets a number), unless
+/// you give them with [`columns`](NewTable::columns); either way they are written into the header
+/// cells as text.
+///
+/// ```
+/// use excel::{Area, NewTable};
+///
+/// let lists = NewTable::new("Insurers", Area::parse("A1:A9")?);
+/// let ledger = NewTable::new("Ledger", Area::parse("A1:C500")?)
+///     .columns(&["Date", "Client", "Insurer"])
+///     .style("TableStyleLight9");
+/// # let _ = (lists, ledger);
+/// # Ok::<(), excel::Error>(())
+/// ```
+#[derive(Debug, Clone)]
+pub struct NewTable {
+    name: String,
+    area: Area,
+    columns: Option<Vec<String>>,
+    style: String,
+    filter: bool,
+}
+
+impl NewTable {
+    /// A table called `name` (used in formulas, as in `Insurers[Insurer]`) over `area`, header row
+    /// included, in Excel's default blue style with filter buttons.
+    pub fn new(name: &str, area: Area) -> Self {
+        NewTable { name: name.to_string(), area, columns: None, style: "TableStyleMedium2".into(), filter: true }
+    }
+
+    /// The column names, one for each column of the area, written into the header row.
+    pub fn columns(mut self, names: &[&str]) -> Self {
+        self.columns = Some(names.iter().map(|n| n.to_string()).collect());
+        self
+    }
+
+    /// One of Excel's table style names, such as `TableStyleLight9` (spaces are removed).
+    pub fn style(mut self, style: &str) -> Self {
+        self.style = style.replace(' ', "");
+        self
+    }
+
+    /// Leave out the filter buttons in the header row.
+    pub fn without_filter(mut self) -> Self {
+        self.filter = false;
+        self
+    }
+}
+
+/// A table [`Editor::add_table`] will add: how it reads, and where its part goes.
+#[derive(Debug, Clone)]
+struct AddedTable {
+    table: Table,
+    id: u32,
+    style: String,
+    filter: bool,
+}
+
 /// Refuses what Excel cannot open: numbers that are not finite and text longer than a cell holds.
 fn check_value(value: &NewValue) -> Result<()> {
     match value {
@@ -195,6 +262,10 @@ pub struct Editor {
     wb: WorkbookPart,
     appends: Vec<(String, TableAppend)>,
     cells: Vec<(String, u32, u16, NewValue)>,
+    new_tables: Vec<AddedTable>,
+    /// Sheet part → rules to add.
+    validations: Vec<(String, DataValidation)>,
+    names: Vec<NameEdit>,
     /// The password a protected workbook was opened with: `save` and `to_bytes` lock it again with it.
     #[cfg(feature = "encryption")]
     password: Option<zeroize::Zeroizing<String>>,
@@ -285,13 +356,16 @@ impl Editor {
             wb,
             appends: Vec::new(),
             cells: Vec::new(),
+            new_tables: Vec::new(),
+            validations: Vec::new(),
+            names: Vec::new(),
             #[cfg(feature = "encryption")]
             password: kept,
         })
     }
 
     /// The tables in the workbook, as they are before any edit (a table you have appended to still
-    /// shows its old area).
+    /// shows its old area, and tables from [`add_table`](Editor::add_table) are not listed).
     ///
     /// # Errors
     ///
@@ -304,6 +378,326 @@ impl Editor {
             }
         }
         Ok(out)
+    }
+
+    /// The tables in the file and the ones [`add_table`](Editor::add_table) adds.
+    fn all_tables(&self) -> Result<Vec<Table>> {
+        let mut out = self.tables()?;
+        out.extend(self.new_tables.iter().map(|t| t.table.clone()));
+        Ok(out)
+    }
+
+    /// The defined names (Formulas › Name Manager), as they are before any edit.
+    pub fn defined_names(&self) -> &[DefinedName] {
+        &self.wb.names
+    }
+
+    /// The names as they will be saved: the file's, with [`define_name`](Editor::define_name) and
+    /// [`remove_name`](Editor::remove_name) applied. (name, sheet index for a local name)
+    fn names_after_edits(&self) -> Vec<(String, Option<usize>)> {
+        let mut out: Vec<(String, Option<usize>)> = self.wb.names.iter().map(|n| (n.name.clone(), n.sheet)).collect();
+        for edit in &self.names {
+            let (name, sheet) = edit.key();
+            out.retain(|(n, s)| !(n.eq_ignore_ascii_case(name) && *s == sheet));
+            if let NameEdit::Define { .. } = edit {
+                out.push((name.to_string(), sheet));
+            }
+        }
+        out
+    }
+
+    /// A worksheet by name: exactly first, then ignoring case, as Excel matches them.
+    fn worksheet(&self, sheet: &str) -> Result<&SheetInfo> {
+        let info = self
+            .wb
+            .sheets
+            .iter()
+            .find(|s| s.name == sheet)
+            .or_else(|| self.wb.sheets.iter().find(|s| s.name.eq_ignore_ascii_case(sheet)))
+            .ok_or_else(|| Error::NoSuchSheet(sheet.to_string()))?;
+        if !info.is_worksheet() {
+            return Err(Error::Unsupported(format!("{:?} is a chart or other sheet without cells", info.name)));
+        }
+        Ok(info)
+    }
+
+    /// The position of a sheet in the workbook, for a name local to it.
+    fn sheet_index(&self, sheet: &str) -> Result<usize> {
+        self.wb
+            .sheets
+            .iter()
+            .position(|s| s.name == sheet)
+            .or_else(|| self.wb.sheets.iter().position(|s| s.name.eq_ignore_ascii_case(sheet)))
+            .ok_or_else(|| Error::NoSuchSheet(sheet.to_string()))
+    }
+
+    /// Makes a new Excel table (Insert › Table) over cells on a sheet. The first row of the area is the
+    /// header row: see [`NewTable`] for where the column names come from. They are written into the
+    /// header cells as text, which keep their format; nothing else on the sheet changes.
+    ///
+    /// The table gets its own part, a free table id, and the relationship and content type Excel
+    /// needs. Rows can then be added with [`append`](Editor::append), and the table can be the source
+    /// of a dropdown through a [defined name](Editor::define_name) such as `Insurers[Insurer]`.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NoSuchSheet`] for a sheet the workbook does not have.
+    /// - [`Error::Invalid`] for a name Excel does not accept or that a table or defined name already
+    ///   has (ignoring case), an area that overlaps another table, has no row under the header or is
+    ///   past Excel's last cell, or column names that are empty, over 255 characters, repeated or not
+    ///   one for each column.
+    /// - [`Error::Unsupported`] for an area with merged cells or under the sheet's own filter, which
+    ///   Excel does not allow in a table.
+    ///
+    /// ```
+    /// use excel::{Area, Editor, NewTable, Workbook};
+    /// # let mut w = excel::write::Workbook::new();
+    /// # let id = w.add_sheet("Lists")?;
+    /// # w.sheet(id).write(0, 0, "Insurer", None)?.write(1, 0, "Example Mutual", None)?.write(2, 0, "Sample Assurance", None)?;
+    /// # let bytes = w.to_bytes()?;
+    ///
+    /// let mut editor = Editor::from_bytes(bytes)?;
+    /// editor.add_table("Lists", NewTable::new("Insurers", Area::parse("A1:A3")?))?;
+    /// editor.define_name("InsurerList", "=Insurers[Insurer]", None)?;
+    ///
+    /// let book = Workbook::from_bytes(editor.to_bytes()?)?;
+    /// assert_eq!(book.table("Insurers")?.columns[0].name, "Insurer");
+    /// # Ok::<(), excel::Error>(())
+    /// ```
+    pub fn add_table(&mut self, sheet: &str, table: NewTable) -> Result<&mut Self> {
+        let info = self.worksheet(sheet)?.clone();
+        let NewTable { name, area: a, columns, style, filter } = table;
+        if a.first_row > a.last_row || a.first_col > a.last_col || a.last_row > MAX_ROW || a.last_col > MAX_COL {
+            return Err(Error::Invalid(format!("table {name} has an area that is back to front or past Excel's last cell")));
+        }
+        if a.first_row == a.last_row {
+            return Err(Error::Invalid(format!("table {name} needs at least one row under its headings")));
+        }
+        if !crate::write::valid_table_name(&name) {
+            return Err(Error::Invalid(format!("{name:?} is not a valid table name")));
+        }
+        let tables = self.all_tables()?;
+        if tables.iter().any(|t| t.name.eq_ignore_ascii_case(&name))
+            || self.names_after_edits().iter().any(|(n, _)| n.eq_ignore_ascii_case(&name))
+        {
+            return Err(Error::Invalid(format!("there is already a table or defined name called {name:?}")));
+        }
+        if let Some(t) = tables.iter().find(|t| t.sheet_part == info.part && crate::write::overlaps(&t.area, &a)) {
+            return Err(Error::Invalid(format!("table {name} would overlap table {}", t.name)));
+        }
+        let xml = self.archive.read(&info.part)?;
+        let index = RowIndex::build(&xml)?;
+        check_free_for_table(&xml[index.data_end..], a, &name)?;
+        let present = self.header_cells(&xml, &index, &info.name, a)?;
+        let headings = match columns {
+            Some(given) => {
+                if given.len() != a.width() as usize {
+                    return Err(Error::Invalid(format!("table {name} covers {} columns but names {}", a.width(), given.len())));
+                }
+                let mut seen = std::collections::HashSet::new();
+                for h in &given {
+                    if h.is_empty() || h.chars().count() > 255 {
+                        return Err(Error::Invalid(format!("table {name} has a heading that is empty or over 255 characters")));
+                    }
+                    if !seen.insert(h.to_lowercase()) {
+                        return Err(Error::Invalid(format!("table {name} has two columns called {h:?}")));
+                    }
+                }
+                given
+            }
+            None => {
+                let headings = headings_from_cells(&present);
+                if let Some(h) = headings.iter().find(|h| h.chars().count() > 255) {
+                    return Err(Error::Invalid(format!(
+                        "table {name} has a heading over 255 characters: {:?}…",
+                        h.chars().take(20).collect::<String>()
+                    )));
+                }
+                headings
+            }
+        };
+        for (i, h) in headings.iter().enumerate() {
+            if present[i].as_ref().is_none_or(|(text, is_text)| !*is_text || text != h) {
+                self.cells.push((info.name.clone(), a.first_row, a.first_col + i as u16, NewValue::Text(h.clone())));
+            }
+        }
+        // A free id and part name. Tables are numbered across the workbook.
+        let mut id = 0u32;
+        for t in self.tables()? {
+            let part = self.archive.read(&t.part)?;
+            let mut r = Reader::new(&part);
+            loop {
+                match r.next() {
+                    Event::Start(tag) | Event::Empty(tag) if tag.local_name() == b"table" => {
+                        id = id.max(tag.attr_str(b"id").and_then(|v| v.parse().ok()).unwrap_or(0));
+                        break;
+                    }
+                    Event::Eof => break,
+                    _ => {}
+                }
+            }
+        }
+        id = self.new_tables.iter().map(|t| t.id).fold(id, u32::max) + 1;
+        let folder = self.wb.part.rsplit_once('/').map_or(String::new(), |(f, _)| format!("{f}/"));
+        let taken = |p: &str| {
+            self.archive.entries().iter().any(|e| e.name.eq_ignore_ascii_case(p))
+                || self.new_tables.iter().any(|t| t.table.part.eq_ignore_ascii_case(p))
+        };
+        let part = (1..).map(|n| format!("{folder}tables/table{n}.xml")).find(|p| !taken(p)).expect("names run out");
+        let table = Table {
+            name,
+            sheet: info.name.clone(),
+            area: a,
+            header_rows: 1,
+            totals_rows: 0,
+            columns: headings.into_iter().map(|name| TableColumn { name, formula: None }).collect(),
+            part,
+            sheet_part: info.part.clone(),
+        };
+        self.new_tables.push(AddedTable { table, id, style, filter });
+        Ok(self)
+    }
+
+    /// What the header cells of an area hold, after the cell edits already asked for: (text, whether
+    /// it is text) for each column, `None` for an empty cell.
+    fn header_cells(&self, xml: &[u8], index: &RowIndex, sheet: &str, a: Area) -> Result<Vec<Option<(String, bool)>>> {
+        let width = a.width() as usize;
+        let mut out: Vec<Option<(String, bool)>> = vec![None; width];
+        if let Ok(i) = index.find(a.first_row) {
+            let span = index.rows[i];
+            let mut strings: Option<SharedStrings> = None;
+            for (col, kind, raw) in cell_contents(&xml[span.start..span.end]) {
+                if col < a.first_col || col > a.last_col {
+                    continue;
+                }
+                let value = match kind.as_deref() {
+                    Some("s") => {
+                        if strings.is_none() {
+                            strings = Some(match self.wb.rels.iter().find(|r| r.is("sharedStrings")) {
+                                Some(rel) if self.archive.contains(&rel.target) => {
+                                    SharedStrings::parse(&self.archive.read_xml(&rel.target)?)?
+                                }
+                                _ => SharedStrings::default(),
+                            });
+                        }
+                        let text = raw.trim().parse().ok().and_then(|i| strings.as_ref()?.get(i)).unwrap_or_default();
+                        Some((text.to_string(), true))
+                    }
+                    Some("inlineStr") => Some((raw, true)),
+                    Some("b") => Some((if raw.trim() == "1" { "TRUE" } else { "FALSE" }.to_string(), false)),
+                    Some("str" | "e") => Some((raw, false)),
+                    _ => raw.trim().parse::<f64>().ok().map(|n| (format_number(n), false)),
+                };
+                out[(col - a.first_col) as usize] = value.filter(|(t, _)| !t.is_empty());
+            }
+        }
+        for (s, row, col, value) in &self.cells {
+            if s == sheet && *row == a.first_row && (a.first_col..=a.last_col).contains(col) {
+                out[(*col - a.first_col) as usize] = match value {
+                    NewValue::Text(t) if !t.is_empty() => Some((t.clone(), true)),
+                    NewValue::Number(n) | NewValue::Date(n) => Some((format_number(*n), false)),
+                    NewValue::Bool(b) => Some((if *b { "TRUE" } else { "FALSE" }.to_string(), false)),
+                    _ => None,
+                };
+            }
+        }
+        Ok(out)
+    }
+
+    /// Defines a name (Formulas › Name Manager), or replaces the definition of one the workbook
+    /// already has. `refers_to` is a formula as you would type it, usually a range (`=Lists!$A$2:$A$9`)
+    /// or a table column (`=Insurers[Insurer]`). With `sheet`, the name is local to that sheet.
+    ///
+    /// Names are kept in Excel's order (by name, ignoring case). A dropdown takes its choices from a
+    /// name with [`DataValidation::list_from`](crate::write::DataValidation::list_from).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Invalid`] for a name Excel does not accept (it must start with a letter, `_` or
+    ///   `\`, have no spaces, and not read as a cell such as `A1` or `R1C1`), one that a table
+    ///   already has, or an empty `refers_to`.
+    /// - [`Error::NoSuchSheet`] for a `sheet` the workbook does not have.
+    ///
+    /// ```
+    /// # let mut w = excel::write::Workbook::new();
+    /// # w.add_sheet("Lists")?;
+    /// # let mut editor = excel::Editor::from_bytes(w.to_bytes()?)?;
+    /// editor.define_name("AgencyList", "=Lists!$B$2:$B$40", None)?;
+    /// editor.define_name("Print_Titles_Note", "=Lists!$A$1", Some("Lists"))?;
+    /// assert!(editor.define_name("A1", "=Lists!$A$1", None).is_err()); // reads as a cell
+    /// # Ok::<(), excel::Error>(())
+    /// ```
+    pub fn define_name(&mut self, name: &str, refers_to: &str, sheet: Option<&str>) -> Result<&mut Self> {
+        if !crate::write::valid_table_name(name) {
+            return Err(Error::Invalid(format!("{name:?} is not a name Excel accepts")));
+        }
+        let sheet = sheet.map(|s| self.sheet_index(s)).transpose()?;
+        if self.all_tables()?.iter().any(|t| t.name.eq_ignore_ascii_case(name)) {
+            return Err(Error::Invalid(format!("there is already a table called {name:?}")));
+        }
+        let formula = crate::formula::to_file(refers_to, None).text;
+        if formula.trim().is_empty() {
+            return Err(Error::Invalid(format!("the name {name:?} needs something to refer to")));
+        }
+        if formula.encode_utf16().count() > 8192 {
+            return Err(Error::Invalid("a name's formula over 8,192 characters".into()));
+        }
+        self.names.push(NameEdit::Define { name: name.to_string(), formula, sheet });
+        Ok(self)
+    }
+
+    /// Removes a defined name: the workbook one with `sheet` `None`, or the one local to `sheet`.
+    /// Formulas that use it show `#NAME?` once Excel recalculates.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if there is no such name (after the edits already asked for), and
+    /// [`Error::NoSuchSheet`] for a `sheet` the workbook does not have.
+    pub fn remove_name(&mut self, name: &str, sheet: Option<&str>) -> Result<&mut Self> {
+        let sheet = sheet.map(|s| self.sheet_index(s)).transpose()?;
+        if !self.names_after_edits().iter().any(|(n, s)| n.eq_ignore_ascii_case(name) && *s == sheet) {
+            return Err(Error::Invalid(format!("there is no name called {name:?}{}", if sheet.is_some() { " on that sheet" } else { "" })));
+        }
+        self.names.push(NameEdit::Remove { name: name.to_string(), sheet });
+        Ok(self)
+    }
+
+    /// Adds a data validation rule (Data › Data Validation) to a sheet: a dropdown list or limits on
+    /// what may be typed. Rules are made as for the writer, with
+    /// [`DataValidation`](crate::write::DataValidation); the sheet's other rules are kept.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoSuchSheet`] for a sheet the workbook does not have, and [`Error::Invalid`] for a
+    /// rule Excel cannot store (a list or formula over 255 characters, a message title over 32 or a
+    /// message over 255).
+    ///
+    /// ```
+    /// use excel::Area;
+    /// use excel::write::DataValidation;
+    /// # let mut w = excel::write::Workbook::new();
+    /// # w.add_sheet("Ledger")?;
+    /// # let mut editor = excel::Editor::from_bytes(w.to_bytes()?)?;
+    ///
+    /// editor.add_data_validation(
+    ///     "Ledger",
+    ///     DataValidation::list_from(Area::parse("C2:C5000")?, "=InsurerList")
+    ///         .warning()
+    ///         .error_message("Unknown insurer", "Pick an insurer from the list"),
+    /// )?;
+    /// editor.add_data_validation("Ledger", DataValidation::list_of(Area::parse("D2:D5000")?, &["Open", "Closed"]))?;
+    /// # Ok::<(), excel::Error>(())
+    /// ```
+    pub fn add_data_validation(&mut self, sheet: &str, rule: DataValidation) -> Result<&mut Self> {
+        let part = self.worksheet(sheet)?.part.clone();
+        rule.check()?;
+        for a in rule.areas() {
+            if a.first_row > a.last_row || a.first_col > a.last_col || a.last_row > MAX_ROW || a.last_col > MAX_COL {
+                return Err(Error::Invalid(format!("{} is back to front or past Excel's last cell", a.name())));
+            }
+        }
+        self.validations.push((part, rule));
+        Ok(self)
     }
 
     /// Adds a row to the bottom of a table. Rows are added in the order given.
@@ -336,8 +730,11 @@ impl Editor {
     /// # Ok::<(), excel::Error>(())
     /// ```
     pub fn append(&mut self, table: &str, row: TableAppend) -> Result<&mut Self> {
-        let t =
-            self.tables()?.into_iter().find(|t| t.name.eq_ignore_ascii_case(table)).ok_or_else(|| Error::NoSuchTable(table.to_string()))?;
+        let t = self
+            .all_tables()?
+            .into_iter()
+            .find(|t| t.name.eq_ignore_ascii_case(table))
+            .ok_or_else(|| Error::NoSuchTable(table.to_string()))?;
         for (column, value) in &row.values {
             if t.column(column).is_none() {
                 return Err(Error::NoSuchColumn { table: t.name.clone(), column: column.clone() });
@@ -355,7 +752,9 @@ impl Editor {
     }
 
     /// Sets one cell (zero-based row and column). The cell keeps its style; an empty cell takes the
-    /// style of its row or column, as typing in Excel does. `sheet` must match a sheet name exactly.
+    /// style of its row or column, as typing in Excel does. Rows and columns that hold nothing yet,
+    /// past the sheet's used area or beside a table, are fine: the sheet's recorded used area grows to
+    /// take the cell in. `sheet` matches a sheet name as Excel does (exactly, then ignoring case).
     ///
     /// Text is stored in the cell itself. A formula is translated for the file, with `[@Column]` read
     /// against the table the cell is in, if any, and has no stored result. `set_cell` runs after table
@@ -381,18 +780,7 @@ impl Editor {
     /// # Ok::<(), excel::Error>(())
     /// ```
     pub fn set_cell(&mut self, sheet: &str, row: u32, col: u16, value: impl Into<NewValue>) -> Result<&mut Self> {
-        // Sheet names match as in Excel: exactly first, then ignoring case.
-        let info = self
-            .wb
-            .sheets
-            .iter()
-            .find(|s| s.name == sheet)
-            .or_else(|| self.wb.sheets.iter().find(|s| s.name.eq_ignore_ascii_case(sheet)))
-            .ok_or_else(|| Error::NoSuchSheet(sheet.to_string()))?;
-        if !info.is_worksheet() {
-            return Err(Error::Unsupported(format!("{:?} is a chart or other sheet without cells", info.name)));
-        }
-        let sheet = info.name.clone();
+        let sheet = self.worksheet(sheet)?.name.clone();
         if row > MAX_ROW || col > MAX_COL {
             return Err(Error::Invalid(format!("{} is outside the sheet", crate::cell::cell_name(row, col))));
         }
@@ -508,10 +896,13 @@ impl Editor {
     /// The edited package, never encrypted.
     fn plain_bytes(&self) -> Result<Vec<u8>> {
         let mut replaced: HashMap<String, Vec<u8>> = HashMap::new();
+        // Parts the package does not have yet, in the order they are added.
+        let mut added: Vec<String> = Vec::new();
         let mut sheet_xml: HashMap<String, Vec<u8>> = HashMap::new();
         let mut edits: HashMap<String, BTreeMap<u32, BTreeMap<u16, CellEdit>>> = HashMap::new();
         let mut grows: HashMap<String, Vec<(Area, u32)>> = HashMap::new(); // sheet part → (old table area, new last row)
-        let tables = self.tables()?;
+        let mut new_last: HashMap<String, u32> = HashMap::new(); // added table → its last row after appends
+        let tables = self.all_tables()?;
 
         // Table appends become cell edits, styled and filled like the rows above them.
         let mut by_table: Vec<(String, Vec<&TableAppend>)> = Vec::new();
@@ -581,9 +972,13 @@ impl Editor {
                     cells.insert(col, edit);
                 }
             }
-            grows.entry(table.sheet_part.clone()).or_default().push((table.area, old_last + rows.len() as u32));
-            replaced
-                .insert(table.part.clone(), grow_table_xml(&self.archive.read(&table.part)?, table.area, old_last + rows.len() as u32)?);
+            let last = old_last + rows.len() as u32;
+            grows.entry(table.sheet_part.clone()).or_default().push((table.area, last));
+            if self.new_tables.iter().any(|t| t.table.name == table.name) {
+                new_last.insert(table.name.clone(), last);
+            } else {
+                replaced.insert(table.part.clone(), grow_table_xml(&self.archive.read(&table.part)?, table.area, last)?);
+            }
         }
 
         for (sheet, row, col, value) in &self.cells {
@@ -605,6 +1000,93 @@ impl Editor {
                 .insert(*col, CellEdit { value: value.clone(), style: None, cm, stored: stored.map(|t| t.text) });
         }
 
+        // What follows the cells: new data validations, and the parts of new tables.
+        let mut tail_parts: Vec<String> = Vec::new();
+        for part in self.validations.iter().map(|(p, _)| p).chain(self.new_tables.iter().map(|t| &t.table.sheet_part)) {
+            if !tail_parts.contains(part) {
+                tail_parts.push(part.clone());
+            }
+        }
+        for part in &tail_parts {
+            let mut xml = match sheet_xml.remove(part) {
+                Some(x) => x,
+                None => self.archive.read(part)?,
+            };
+            let rules: Vec<&DataValidation> = self.validations.iter().filter(|(p, _)| p == part).map(|(_, r)| r).collect();
+            if !rules.is_empty() {
+                let prefix = structure::root(&xml, part)?.prefix;
+                let mut items = Vec::new();
+                for rule in &rules {
+                    // A rule over a table that rows were added to covers them too.
+                    let mut grown = Vec::new();
+                    rule.render(&mut grown, &prefix);
+                    items.extend_from_slice(&stretch_sqrefs(&grown, grows.get(part).map(Vec::as_slice).unwrap_or(&[])));
+                }
+                xml = structure::add_to_container(
+                    &xml,
+                    part,
+                    structure::SHEET_ORDER,
+                    b"dataValidations",
+                    b"dataValidation",
+                    &items,
+                    rules.len(),
+                )?;
+            }
+            let new: Vec<&AddedTable> = self.new_tables.iter().filter(|t| &t.table.sheet_part == part).collect();
+            if !new.is_empty() {
+                let rels_part = crate::package::rels_path(part);
+                let existing_rels = self.archive.entry(&rels_part).map(|e| e.name.clone());
+                let mut rels = match &existing_rels {
+                    Some(name) => self.archive.read(name)?,
+                    None => structure::empty_rels(),
+                };
+                // The table relationship's type, in the namespace (transitional or strict) the sheet's uses.
+                let base = self
+                    .wb
+                    .rels
+                    .iter()
+                    .find(|r| &r.target == part)
+                    .and_then(|r| r.kind.rsplit_once('/').map(|(b, _)| b.to_string()))
+                    .unwrap_or_else(|| "http://schemas.openxmlformats.org/officeDocument/2006/relationships".into());
+                let (with_ns, r) = structure::relationship_prefix(&xml, part)?;
+                xml = with_ns;
+                let prefix = structure::root(&xml, part)?.prefix;
+                let mut items = Vec::new();
+                for t in &new {
+                    let mut area = t.table.area;
+                    area.last_row = new_last.get(&t.table.name).copied().unwrap_or(area.last_row);
+                    let columns = t.table.columns.iter().map(|c| crate::write::TableColumn::new(&c.name)).collect();
+                    let mut spec = crate::write::Table::new(&t.table.name, area, columns).style(&t.style);
+                    if !t.filter {
+                        spec = spec.without_filter();
+                    }
+                    replaced.insert(t.table.part.clone(), crate::write::table_xml(&spec, t.id as usize, &[]));
+                    added.push(t.table.part.clone());
+                    let (new_rels, id) = structure::add_relationship(
+                        &rels,
+                        &rels_part,
+                        &format!("{base}/table"),
+                        &structure::relative_target(part, &t.table.part),
+                    )?;
+                    rels = new_rels;
+                    items.extend_from_slice(format!("<{prefix}tablePart {r}:id=\"{id}\"/>").as_bytes());
+                    let ct = self.current(&replaced, "[Content_Types].xml")?;
+                    replaced.insert("[Content_Types].xml".into(), structure::add_override(&ct, &t.table.part, TABLE_CONTENT_TYPE)?);
+                }
+                match existing_rels {
+                    Some(name) => {
+                        replaced.insert(name, rels);
+                    }
+                    None => {
+                        replaced.insert(rels_part.clone(), rels);
+                        added.push(rels_part);
+                    }
+                }
+                xml = structure::add_to_container(&xml, part, structure::SHEET_ORDER, b"tableParts", b"tablePart", &items, new.len())?;
+            }
+            sheet_xml.insert(part.clone(), xml);
+        }
+
         let mut needs_metadata = false;
         for (part, rows) in &edits {
             let xml = &sheet_xml[part];
@@ -612,18 +1094,33 @@ impl Editor {
             let new = splice_sheet(xml, rows, grows.get(part).map(Vec::as_slice).unwrap_or(&[]))?;
             replaced.insert(part.clone(), new);
         }
+        for part in &tail_parts {
+            if !edits.contains_key(part) {
+                replaced.insert(part.clone(), sheet_xml.remove(part).expect("read above"));
+            }
+        }
+
+        let wb_part = self.wb.part.clone();
+        for edit in &self.names {
+            let xml = self.current(&replaced, &wb_part)?;
+            replaced.insert(wb_part.clone(), structure::apply_name_edit(&xml, &wb_part, edit)?);
+        }
 
         let mut removed: Vec<String> = Vec::new();
+        if !edits.is_empty() || !self.names.is_empty() {
+            // New formulas have no results yet, and a changed name can change the results of the ones
+            // that use it: have Excel recalculate on opening.
+            let xml = self.current(&replaced, &wb_part)?;
+            replaced.insert(wb_part.clone(), full_calc_on_load(&xml));
+        }
         if !edits.is_empty() {
-            // The new cells have no calculated results yet: have Excel recalculate on opening. The
-            // calculation chain lists formula cells; Excel rebuilds it, so drop it rather than let it
-            // go stale.
-            replaced.insert(self.wb.part.clone(), full_calc_on_load(&self.archive.read(&self.wb.part)?));
+            // The calculation chain lists formula cells; Excel rebuilds it, so drop it rather than let
+            // it go stale.
             if let Some(rel) = self.wb.rels.iter().find(|r| r.is("calcChain")) {
                 removed.push(rel.target.clone());
                 let rels_part = crate::package::rels_path(&self.wb.part);
-                replaced.insert(rels_part.clone(), drop_relationship(&self.archive.read(&rels_part)?, &rel.id));
-                let ct = self.archive.read("[Content_Types].xml")?;
+                replaced.insert(rels_part.clone(), drop_relationship(&self.current(&replaced, &rels_part)?, &rel.id));
+                let ct = self.current(&replaced, "[Content_Types].xml")?;
                 replaced.insert("[Content_Types].xml".into(), drop_override(&ct, &rel.target));
             }
             if needs_metadata && !self.wb.rels.iter().any(|r| r.is("sheetMetadata")) {
@@ -641,8 +1138,97 @@ impl Editor {
                 None => items.push(Item::Copy(&self.archive, entry)),
             }
         }
+        for name in added {
+            let bytes = replaced.remove(&name).expect("added parts are made above");
+            items.push(Item::New(NewPart::whole(name, bytes)));
+        }
         write_package(items, 6, None)
     }
+
+    /// A part as edited so far, or as it is in the file.
+    fn current(&self, replaced: &HashMap<String, Vec<u8>>, part: &str) -> Result<Vec<u8>> {
+        match replaced.get(part) {
+            Some(bytes) => Ok(bytes.clone()),
+            None => self.archive.read(part),
+        }
+    }
+}
+
+/// Refuses a new table over merged cells or under the sheet's own filter, which Excel repairs.
+fn check_free_for_table(tail: &[u8], a: Area, name: &str) -> Result<()> {
+    let mut r = Reader::new(tail);
+    loop {
+        match r.next() {
+            Event::Start(t) | Event::Empty(t) if matches!(t.local_name(), b"mergeCell" | b"autoFilter") => {
+                let Some(area) = t.attr_str(b"ref").and_then(|v| Area::parse(&v).ok()) else { continue };
+                if crate::write::overlaps(&area, &a) {
+                    let what = if t.local_name() == b"mergeCell" { "merged cells" } else { "the sheet's filter" };
+                    return Err(Error::Unsupported(format!(
+                        "table {name} would take in {what} at {}; Excel does not allow that",
+                        area.name()
+                    )));
+                }
+            }
+            Event::Start(t) if matches!(t.local_name(), b"extLst" | b"conditionalFormatting" | b"dataValidations") => r.skip_element(),
+            Event::Eof => return Ok(()),
+            _ => {}
+        }
+    }
+}
+
+/// Column names from header cells, as Excel makes them: an empty one is `ColumnN` (its position), and
+/// one already taken (ignoring case) gets the next free number after it.
+fn headings_from_cells(cells: &[Option<(String, bool)>]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(cells.len());
+    for (i, c) in cells.iter().enumerate() {
+        let base = match c {
+            Some((text, _)) => text.clone(),
+            None => format!("Column{}", i + 1),
+        };
+        let mut name = base.clone();
+        let mut n = 2;
+        while out.iter().any(|o| o.eq_ignore_ascii_case(&name)) {
+            name = format!("{base}{n}");
+            n += 1;
+        }
+        out.push(name);
+    }
+    out
+}
+
+/// Each cell of one row's XML: its column, its type (`t`), and its value or inline text.
+fn cell_contents(row: &[u8]) -> Vec<(u16, Option<String>, String)> {
+    let mut out = Vec::new();
+    let mut r = Reader::new(row);
+    let mut next_col = 0u16;
+    loop {
+        match r.next() {
+            Event::Start(t) | Event::Empty(t) if t.local_name() == b"c" => {
+                let empty = matches!(row.get(r.position().wrapping_sub(2)), Some(b'/'));
+                let col = t.attr(b"r").and_then(|a| crate::cell::parse_cell_bytes(a).map(|(_, c)| c)).unwrap_or(next_col);
+                next_col = col.saturating_add(1);
+                let kind = t.attr_str(b"t").map(|k| k.into_owned());
+                let mut text = String::new();
+                if !empty {
+                    loop {
+                        match r.next() {
+                            Event::Start(c) if matches!(c.local_name(), b"v" | b"is") => {
+                                text = crate::xml::unescape_ooxml(std::borrow::Cow::Owned(r.read_text())).into_owned();
+                            }
+                            Event::Start(_) => r.skip_element(),
+                            Event::End(n) if local(n) == b"c" => break,
+                            Event::Eof => break,
+                            _ => {}
+                        }
+                    }
+                }
+                out.push((col, kind, text));
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Where each row of a sheet's XML is.
@@ -1266,6 +1852,9 @@ pub(crate) fn save_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod edit_tests;
 
 #[cfg(test)]
 mod tests {

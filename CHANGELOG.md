@@ -7,6 +7,23 @@ bumps the minor number).
 
 ## [Unreleased]
 
+### Added
+
+- **Reading data validations:** `Workbook::data_validations(sheet)` gives each rule's kind, operator,
+  cells (`sqref`), formulas, error style and messages, prompt and blank setting, as a new
+  `Validation`, from `.xlsx` and `.xlsm` files (rules in Excel's `x14` extension included). Python:
+  `book.data_validations(sheet)`.
+- **Editor: new tables** with `Editor::add_table(sheet, NewTable::new(name, area))`: column names
+  from the header row (or given), a free table id, and the table part, relationship, content type and
+  `tableParts` entry Excel needs. Clashing names and areas are refused. A new table can be appended to.
+- **Editor: defined names** with `Editor::define_name(name, refers_to, sheet)` and
+  `Editor::remove_name(name, sheet)`, kept in Excel's order; `Editor::defined_names()` lists them.
+- **Editor: data validations** with `Editor::add_data_validation(sheet, rule)`, taking the writer's
+  `DataValidation`, placed in schema order and counted.
+- `write::DataValidation::allow_blank(bool)`, for rules that refuse empty cells.
+- Python: `Editor.add_table()`, `define_name()`, `remove_name()`, `add_data_validation()` and
+  `defined_names`.
+
 ## [0.4.1] - 2026-12-10
 
 ### Fixed

@@ -6,6 +6,7 @@ mod range;
 mod rows;
 mod strings;
 mod styles;
+mod validation;
 
 use std::path::Path;
 
@@ -14,6 +15,7 @@ pub use rows::{Cell, Row, Rows};
 pub(crate) use rows::{RawCell, Slot};
 pub(crate) use strings::SharedStrings;
 pub(crate) use styles::{Styles, code_is_date};
+pub use validation::Validation;
 
 use crate::cell::Area;
 use crate::cell_error::CellError;
@@ -775,6 +777,48 @@ impl Workbook {
         merged_cells_of(&part, self.archive.stream(&part)?)
     }
 
+    /// A sheet's data validation rules (Data › Data Validation): dropdown lists and limits on what may
+    /// be typed, in the order the file lists them. See [`Validation`].
+    ///
+    /// Rules are read from `.xlsx` and `.xlsm` files, including the ones Excel keeps in an extension
+    /// (some lists whose source is on another sheet). A CSV file has none.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NoSuchSheet`] if there is no such sheet.
+    /// - [`Error::Unsupported`] for `.xlsb`, `.xls`, XML Spreadsheet 2003 and `.ods` files, whose
+    ///   rules are not read (rather than an empty list that would look like none).
+    /// - [`Error::Xml`] or [`Error::Zip`] for a damaged sheet.
+    ///
+    /// ```
+    /// # use excel::{Area, write::{DataValidation, Workbook as W}};
+    /// # let mut w = W::new();
+    /// # let id = w.add_sheet("Ledger")?;
+    /// # w.define_name("InsurerList", "=Lists!$A$2:$A$9");
+    /// # w.sheet(id).data_validation(DataValidation::list_from(Area::parse("C2:C500")?, "=InsurerList").warning());
+    /// # let bytes = w.to_bytes()?;
+    /// let book = excel::Workbook::from_bytes(bytes)?;
+    /// for rule in book.data_validations("Ledger")? {
+    ///     println!("{} {} {:?}", rule.sqref, rule.kind, rule.formula1); // C2:C500 list Some("InsurerList")
+    /// }
+    /// # assert_eq!(book.data_validations("Ledger")?[0].formula1.as_deref(), Some("InsurerList"));
+    /// # Ok::<(), excel::Error>(())
+    /// ```
+    pub fn data_validations(&self, sheet: &str) -> Result<Vec<Validation>> {
+        let part = self.worksheet_part(sheet)?;
+        match self.format {
+            crate::FileFormat::Csv => return Ok(Vec::new()),
+            crate::FileFormat::Xlsx => {}
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "data validations are read from .xlsx and .xlsm files, not .{}",
+                    other.extension()
+                )));
+            }
+        }
+        validation::validations_of(&part, self.archive.stream(&part)?)
+    }
+
     /// Every table in the workbook, sheet by sheet. Always empty for `.xls`, `.xlsb` and XML
     /// Spreadsheet 2003 files.
     ///
@@ -841,10 +885,30 @@ fn looks_like_text(bytes: &[u8]) -> bool {
     !head.is_empty() && valid && head.iter().all(|&b| b >= 0x20 || matches!(b, b'\t' | b'\n' | b'\r'))
 }
 
-/// The `<mergeCell ref="…">` areas of a worksheet part. They come after `</sheetData>`, so the part
-/// is inflated in pieces and only what follows the end of the cell data is kept and parsed: memory
-/// stays small however big the sheet, and cell text can't be mistaken for a merge.
-fn merged_cells_of(part: &str, mut stream: impl std::io::Read) -> Result<Vec<Area>> {
+/// The `<mergeCell ref="…">` areas of a worksheet part, which come after `</sheetData>`.
+fn merged_cells_of(part: &str, stream: impl std::io::Read) -> Result<Vec<Area>> {
+    let Some(tail) = after_cell_data(part, stream)? else { return Ok(Vec::new()) };
+    let mut out = Vec::new();
+    let mut r = Reader::new(&tail);
+    loop {
+        match r.next() {
+            Event::Start(t) | Event::Empty(t) if t.local_name() == b"mergeCell" => {
+                if let Some(text) = t.attr_str(b"ref") {
+                    out.push(Area::parse(&text).map_err(|_| crate::error::xml_error(part, format!("bad merged area {text:?}")))?);
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// What follows the cell data of a worksheet part (merges, validations, …), from the end of the
+/// `sheetData` element on; `None` if the part has no cell data. The part is inflated in pieces and
+/// only what follows the end of the cell data is kept: memory stays small however big the sheet, and
+/// cell text can't be mistaken for what comes after.
+pub(crate) fn after_cell_data(part: &str, mut stream: impl std::io::Read) -> Result<Option<Vec<u8>>> {
     const TAG: &[u8] = b"sheetData";
     // Room for `</x:sheetData>` or `<sheetData/>` to straddle two reads.
     const OVERLAP: usize = 32;
@@ -876,23 +940,7 @@ fn merged_cells_of(part: &str, mut stream: impl std::io::Read) -> Result<Vec<Are
             tail.drain(..tail.len().saturating_sub(OVERLAP));
         }
     }
-    if !past_cells {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    let mut r = Reader::new(&tail);
-    loop {
-        match r.next() {
-            Event::Start(t) | Event::Empty(t) if t.local_name() == b"mergeCell" => {
-                if let Some(text) = t.attr_str(b"ref") {
-                    out.push(Area::parse(&text).map_err(|_| crate::error::xml_error(part, format!("bad merged area {text:?}")))?);
-                }
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-    }
-    Ok(out)
+    Ok(past_cells.then_some(tail))
 }
 
 pub(crate) fn parse_table(bytes: &[u8], part: &str, sheet: &SheetInfo) -> Result<Table> {

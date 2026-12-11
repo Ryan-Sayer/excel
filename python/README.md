@@ -60,6 +60,7 @@ book.tables()             # [{'name': 'Ledger', 'sheet': 'Data', 'area': 'A1:D40
 book.read_table("Ledger") # header row first
 book.defined_names        # [{'name': 'Rates', 'refers_to': 'Data!$B$2:$B$9', 'sheet': None, 'hidden': False}]
 book.merged_cells("Data") # ['A1:D1']
+book.data_validations("Data")  # [{'type': 'list', 'sqref': 'C2:C500', 'formula1': 'InsurerList', 'error_style': 'stop', ...}]
 book.format               # 'xlsx', 'xlsb', 'xls', 'ods' or 'csv'
 ```
 
@@ -136,8 +137,8 @@ Chart kinds are `column`, `bar`, `line`, `pie`, `doughnut`, `scatter` and `area`
 ## Editing a workbook in place
 
 `edit()` opens an `.xlsx` or `.xlsm` file to change, keeping everything you don't touch exactly as
-it was: formats, charts, pivot tables, macros, other sheets. Add rows to the bottom of a table, or
-set single cells:
+it was: formats, charts, pivot tables, macros, other sheets. Add rows to the bottom of a table,
+set single cells, or add tables, defined names and dropdowns:
 
 ```python
 book = excel_rs.edit("ledger.xlsx")                      # password= for an encrypted one
@@ -152,6 +153,34 @@ Column headings match ignoring case. A column you leave out gets the table's cal
 for that column, or stays empty, and new cells take the style of the row above. The table, and the
 conditional formats and validations that covered it, grow to take the new rows in. A plain `str`
 is always text; wrap formulas in `excel_rs.Formula`.
+
+### Tables, names and dropdowns
+
+A typical lookup: a list on one sheet made into a table, a name for its column, and a dropdown on
+another sheet's column that takes its choices from the name.
+
+```python
+book = excel_rs.edit("ledger.xlsx")
+book.add_table("Lists", "Insurers", "A1:A40")            # header row first; names from its cells
+book.define_name("InsurerList", "=Insurers[Insurer]")    # or "=Lists!$A$2:$A$40"; sheet= for a local name
+book.add_data_validation("Ledger", "D2:D5000", list_from="=InsurerList",
+                         error_style="warning",          # or "stop" (the default) or "information"
+                         error_title="Unknown insurer", error="Pick an insurer from the list")
+book.add_data_validation("Ledger", "E2:E5000", list_of=["Open", "Closed"], allow_blank=False)
+book.remove_name("OldList")
+book.save("ledger.xlsx")
+```
+
+`add_table()` takes its column names from the header row's cells, as Excel does (an empty heading
+becomes `Column1`, `Column2`…, a repeated one gets a number), or from `columns=[...]`; either way
+they are written into the header cells. It also takes `style=` (such as `"TableStyleLight9"`) and
+`filter=False`. It refuses a name a table or defined name already has, and an area that overlaps
+another table, merged cells or the sheet's filter. A new table can be appended to like any other.
+`define_name()` replaces a name that already exists, and names are kept in Excel's order.
+`book.defined_names` lists the names as the file had them. `set_cell()` works anywhere on the sheet,
+past the last used row or column and beside a table.
+
+To check a workbook's dropdowns, read them back with `excel_rs.open(path).data_validations(sheet)`.
 
 A workbook opened with a password is locked with the same password when saved;
 `book.remove_password()` saves it unlocked and `save(path, password="new")` sets a new one.
