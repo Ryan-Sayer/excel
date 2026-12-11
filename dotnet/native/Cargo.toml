@@ -1,0 +1,21 @@
+[package]
+name = "excel-dotnet"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "The native part of the ExcelRs NuGet package: a C ABI over the excel crate for .NET."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Ryan-Sayer/excel"
+publish = false
+
+[lib]
+# The file .NET loads: excel_native.dll, libexcel_native.so, libexcel_native.dylib.
+name = "excel_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+excel = { path = "../..", features = ["encryption"] }
+self_cell = "1.3.0"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

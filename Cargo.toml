@@ -1,7 +1,7 @@
 [workspace]
 # `compare` checks this crate against calamine. It is not published, so calamine is never a
 # dependency of `excel`, not even a dev-dependency.
-members = ["compare", "python"]
+members = ["compare", "python", "dotnet/native"]
 exclude = ["fuzz"]
 
 [package]
@@ -15,7 +15,7 @@ repository = "https://github.com/Ryan-Sayer/excel"
 readme = "README.md"
 keywords = ["excel", "xlsx", "xls", "ods", "csv"]
 categories = ["parser-implementations", "encoding"]
-exclude = ["tests/private/*", "fuzz/", "compare/", "python/", ".github/"]
+exclude = ["tests/private/*", "fuzz/", "compare/", "python/", "dotnet/", ".github/"]
 
 [dependencies]
 aes = { version = "0.9.2", optional = true }

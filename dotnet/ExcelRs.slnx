@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/ExcelRs/ExcelRs.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/ExcelRs.Tests/ExcelRs.Tests.csproj" />
+  </Folder>
+  <Folder Name="/bench/">
+    <Project Path="bench/ExcelRs.Bench/ExcelRs.Bench.csproj" />
+  </Folder>
+</Solution>
