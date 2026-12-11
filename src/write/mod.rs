@@ -46,7 +46,6 @@ mod image;
 mod page;
 mod sheet;
 
-use std::collections::HashMap;
 use std::path::Path;
 
 pub use chart::{Chart, ChartKind, Grouping, Legend, Series};
@@ -503,7 +502,9 @@ impl Workbook {
         }
         // 2. The shared string table, in first-use order.
         let mut sst: Vec<SstItem<'_>> = Vec::new();
-        let mut sst_ids: HashMap<&str, u32> = HashMap::new();
+        let mut sst_ids: foldhash::HashMap<&str, u32> = foldhash::HashMap::default();
+        // One sheet's texts are distinct already, so they need no look-up.
+        let one_sheet = self.sheets.len() == 1;
         for (ws, p) in self.sheets.iter().zip(prepared.iter_mut()) {
             let mut map = vec![u32::MAX; ws.texts.items.len()];
             let mut rich_map = vec![u32::MAX; ws.rich.len()];
@@ -511,10 +512,15 @@ impl Workbook {
                 match c.data {
                     Data::Text(id) if map[id as usize] == u32::MAX => {
                         let text: &str = &ws.texts.items[id as usize];
-                        map[id as usize] = *sst_ids.entry(text).or_insert_with(|| {
+                        map[id as usize] = if one_sheet {
                             sst.push(SstItem::Plain(text));
                             sst.len() as u32 - 1
-                        });
+                        } else {
+                            *sst_ids.entry(text).or_insert_with(|| {
+                                sst.push(SstItem::Plain(text));
+                                sst.len() as u32 - 1
+                            })
+                        };
                     }
                     // Rich strings are kept as they are, one entry each.
                     Data::Rich(id) if rich_map[id as usize] == u32::MAX => {

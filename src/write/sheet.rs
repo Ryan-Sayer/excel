@@ -10,13 +10,13 @@ use crate::cell::{Area, MAX_COL, MAX_ROW, push_cell_name, push_u32};
 use crate::cell_error::CellError;
 use crate::error::{Error, Result};
 use crate::escape::{escape_attr_into, escape_into, escape_plain_into};
-use crate::read::format_number;
+use crate::read::{format_number, push_number};
 
 /// Text kept once per sheet, however many cells repeat it.
 #[derive(Default)]
 pub(crate) struct Interner {
     pub items: Vec<Box<str>>,
-    map: HashMap<Box<str>, u32>,
+    map: foldhash::HashMap<Box<str>, u32>,
 }
 
 impl Interner {
@@ -1237,8 +1237,12 @@ pub(crate) fn render_rows(
             row_attrs(&mut out, info);
         }
         out.push(b'>');
+        // A cell right after the one before it needs no address: readers count it on.
+        let mut next_col = 0;
         while i < range.end && p.cells[i].row == row {
-            render_cell(&mut out, p, results, i);
+            let col = p.cells[i].col;
+            render_cell(&mut out, p, results, i, col != next_col);
+            next_col = col + 1;
             i += 1;
         }
         out.extend_from_slice(b"</row>");
@@ -1276,11 +1280,15 @@ pub(crate) fn row_attrs(out: &mut Vec<u8>, info: &RowInfo) {
     }
 }
 
-fn render_cell(out: &mut Vec<u8>, p: &Prepared, results: &Interner, i: usize) {
+fn render_cell(out: &mut Vec<u8>, p: &Prepared, results: &Interner, i: usize, address: bool) {
     let c = &p.cells[i];
-    out.extend_from_slice(b"<c r=\"");
-    push_cell_name(out, c.row, c.col);
-    out.push(b'"');
+    if address {
+        out.extend_from_slice(b"<c r=\"");
+        push_cell_name(out, c.row, c.col);
+        out.push(b'"');
+    } else {
+        out.extend_from_slice(b"<c");
+    }
     if c.style != 0 {
         out.extend_from_slice(b" s=\"");
         push_u32(out, c.style);
@@ -1289,7 +1297,7 @@ fn render_cell(out: &mut Vec<u8>, p: &Prepared, results: &Interner, i: usize) {
     match c.data {
         Data::Number(n) => {
             out.extend_from_slice(b"><v>");
-            out.extend_from_slice(format_number(n).as_bytes());
+            push_number(out, n);
             out.extend_from_slice(b"</v></c>");
         }
         Data::Text(id) => {
@@ -1356,7 +1364,7 @@ fn render_cell(out: &mut Vec<u8>, p: &Prepared, results: &Interner, i: usize) {
                 Cached::None => {}
                 Cached::Number(n) => {
                     out.extend_from_slice(b"<v>");
-                    out.extend_from_slice(format_number(n).as_bytes());
+                    push_number(out, n);
                     out.extend_from_slice(b"</v>");
                 }
                 Cached::Text(t) => {
