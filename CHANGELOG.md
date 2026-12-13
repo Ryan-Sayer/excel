@@ -15,6 +15,8 @@ bumps the minor number).
 - **Sparklines:** `Worksheet::add_sparklines` with `Sparklines` (line, column or win/loss), small charts
   inside one cell each, with their own colours for negative, high, low, first and last points.
 - `.xls` and `.ods` refuse a workbook that has either, naming it.
+- `Format::unlocked`: a cell that stays open to typing on a protected sheet (a box to fill in or a
+  dropdown to choose from).
 
 ## [0.4.4] - 2026-12-11
 

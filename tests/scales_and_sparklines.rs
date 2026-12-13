@@ -36,8 +36,13 @@ fn months_sheet() -> Writer {
     book
 }
 
-/// The first worksheet's XML, from the written package (walked by its local file headers).
+/// The first worksheet's XML, from the written package.
 fn sheet_xml(bytes: &[u8]) -> String {
+    part(bytes, "xl/worksheets/sheet1.xml")
+}
+
+/// A part of the written package, walked by its local file headers.
+fn part(bytes: &[u8], wanted: &str) -> String {
     let u16_at = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]) as usize;
     let u32_at = |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
     let mut at = 0;
@@ -46,7 +51,7 @@ fn sheet_xml(bytes: &[u8]) -> String {
         let (name_len, extra_len) = (u16_at(at + 26), u16_at(at + 28));
         let name = std::str::from_utf8(&bytes[at + 30..at + 30 + name_len]).unwrap();
         let data = &bytes[at + 30 + name_len + extra_len..at + 30 + name_len + extra_len + size];
-        if name == "xl/worksheets/sheet1.xml" {
+        if name == wanted {
             let mut xml = String::new();
             if method == 0 {
                 xml = String::from_utf8(data.to_vec()).unwrap();
@@ -57,7 +62,7 @@ fn sheet_xml(bytes: &[u8]) -> String {
         }
         at += 30 + name_len + extra_len + size;
     }
-    panic!("no xl/worksheets/sheet1.xml with sizes in its header");
+    panic!("no {wanted} with sizes in its header");
 }
 
 #[test]
@@ -112,4 +117,20 @@ fn mistakes_are_refused() {
 fn xls_and_ods_say_they_cannot_hold_them() {
     assert!(months_sheet().to_bytes_as(excel::FileFormat::Xls).is_err());
     assert!(months_sheet().to_bytes_as(excel::FileFormat::Ods).is_err());
+}
+
+#[test]
+fn an_unlocked_cell_stays_open_on_a_protected_sheet() {
+    let mut book = Writer::new();
+    let id = book.add_sheet("Pick").unwrap();
+    let open = book.add_format(excel::write::Format::new().unlocked());
+    let plain = book.add_format(excel::write::Format::new().bold());
+    let sheet = book.sheet(id);
+    sheet.protect();
+    sheet.write(0, 0, "Choose", Some(plain)).unwrap();
+    sheet.write(0, 1, "Person 1", Some(open)).unwrap();
+    let bytes = book.to_bytes().unwrap();
+    let styles = part(&bytes, "xl/styles.xml");
+    assert_eq!(styles.matches(r#"applyProtection="1"><protection locked="0"/></xf>"#).count(), 1, "{styles}");
+    assert!(sheet_xml(&bytes).contains("<sheetProtection"));
 }

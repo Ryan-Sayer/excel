@@ -148,6 +148,7 @@ pub struct Format {
     pub(crate) border_left: Option<(BorderStyle, Option<Color>)>,
     pub(crate) border_right: Option<(BorderStyle, Option<Color>)>,
     pub(crate) border_top: Option<(BorderStyle, Option<Color>)>,
+    pub(crate) unlocked: bool,
 }
 
 /// One edge of a cell's border: its line style and colour (`None` is automatic).
@@ -219,6 +220,12 @@ impl Format {
     /// Vertical alignment: top, centre or bottom.
     pub fn valign(mut self, valign: VAlign) -> Self {
         self.valign = Some(valign);
+        self
+    }
+    /// Leave the cell open to typing when its sheet is [protected](super::Worksheet::protect): a
+    /// box to fill in, or a dropdown to choose from, on a sheet that is otherwise locked.
+    pub fn unlocked(mut self) -> Self {
+        self.unlocked = true;
         self
     }
     /// Wrap long text onto more lines instead of running it past the cell.
@@ -302,6 +309,7 @@ impl Format {
             align: other.align.or(self.align),
             valign: other.valign.or(self.valign),
             wrap: self.wrap || other.wrap,
+            unlocked: self.unlocked || other.unlocked,
             indent: other.indent.max(self.indent),
             border: other.border.or(self.border),
             border_bottom: other.border_bottom.or(self.border_bottom),
@@ -459,12 +467,23 @@ impl Styles {
                 xf.push_str(" applyBorder=\"1\"");
             }
             let align = alignment_xml(f);
-            if let Some(a) = align {
-                xf.push_str(" applyAlignment=\"1\">");
-                xf.push_str(&a);
-                xf.push_str("</xf>");
-            } else {
+            if align.is_some() {
+                xf.push_str(" applyAlignment=\"1\"");
+            }
+            if f.unlocked {
+                xf.push_str(" applyProtection=\"1\"");
+            }
+            if align.is_none() && !f.unlocked {
                 xf.push_str("/>");
+            } else {
+                xf.push('>');
+                if let Some(a) = align {
+                    xf.push_str(&a);
+                }
+                if f.unlocked {
+                    xf.push_str("<protection locked=\"0\"/>");
+                }
+                xf.push_str("</xf>");
             }
             xfs.extend_from_slice(xf.as_bytes());
         }
