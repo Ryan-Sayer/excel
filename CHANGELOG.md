@@ -7,13 +7,16 @@ bumps the minor number).
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-13
+
 ### Added
 
 - **Data bars and colour scales:** `Worksheet::data_bars` puts a bar in each cell as long as its value
   is against the range's smallest and largest; `Worksheet::colour_scale` fills each cell with a colour
   for its value, from two or three colours.
 - **Sparklines:** `Worksheet::add_sparklines` with `Sparklines` (line, column or win/loss), small charts
-  inside one cell each, with their own colours for negative, high, low, first and last points.
+  inside one cell each, with their own colours for negative, high, low, first and last points, and
+  a scale that can start at zero.
 - `.xls` and `.ods` refuse a workbook that has either, naming it.
 - `Format::unlocked`: a cell that stays open to typing on a protected sheet (a box to fill in or a
   dropdown to choose from).
@@ -329,7 +332,8 @@ First release, published as `excel`.
   module; the `cell` module and `Area`; `is_open_in_excel`.
 - Dual licence, MIT or Apache-2.0.
 
-[Unreleased]: https://github.com/Ryan-Sayer/excel/compare/v0.4.4...HEAD
+[Unreleased]: https://github.com/Ryan-Sayer/excel/compare/v0.4.5...HEAD
+[0.4.5]: https://github.com/Ryan-Sayer/excel/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/Ryan-Sayer/excel/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/Ryan-Sayer/excel/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/Ryan-Sayer/excel/compare/v0.4.1...v0.4.2
