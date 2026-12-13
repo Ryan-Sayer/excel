@@ -106,6 +106,7 @@ pub struct Sparklines {
     first: Option<Color>,
     last: Option<Color>,
     axis: bool,
+    from_zero: bool,
     weight: Option<f64>,
 }
 
@@ -123,6 +124,7 @@ impl Sparklines {
             first: None,
             last: None,
             axis: false,
+            from_zero: false,
             weight: None,
         }
     }
@@ -183,6 +185,13 @@ impl Sparklines {
         self
     }
 
+    /// Start every sparkline's scale at zero, so a small month looks small. Without it each one runs
+    /// from its own lowest value to its highest, and its lowest point sits on the floor.
+    pub fn from_zero(mut self) -> Self {
+        self.from_zero = true;
+        self
+    }
+
     /// How thick a line is, in points (Excel's default is 0.75).
     pub fn line_weight(mut self, points: f64) -> Self {
         self.weight = Some(points);
@@ -200,6 +209,9 @@ impl Sparklines {
         if let Some(weight) = self.weight {
             out.extend_from_slice(format!(" lineWeight=\"{weight}\"").as_bytes());
         }
+        if self.from_zero {
+            out.extend_from_slice(b" manualMin=\"0\"");
+        }
         out.extend_from_slice(b" displayEmptyCellsAs=\"gap\"");
         for (on, name) in [
             (self.markers.is_some(), "markers"),
@@ -213,6 +225,9 @@ impl Sparklines {
             if on {
                 out.extend_from_slice(format!(" {name}=\"1\"").as_bytes());
             }
+        }
+        if self.from_zero {
+            out.extend_from_slice(b" minAxisType=\"custom\"");
         }
         out.push(b'>');
         // Excel writes every colour, in this order, whether or not it is shown.

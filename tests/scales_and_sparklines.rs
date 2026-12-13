@@ -27,7 +27,8 @@ fn months_sheet() -> Writer {
                 .colour(Color::hex("#7D1A22"))
                 .negative(Color::hex("#C00000"))
                 .high(Color::hex("#1E5B2E"))
-                .axis(),
+                .axis()
+                .from_zero(),
         )
         .unwrap();
     sheet
@@ -83,7 +84,7 @@ fn data_bars_colour_scales_and_sparklines_are_written_and_the_values_still_read(
     assert!(xml.ends_with("</x14:sparklineGroups></ext></extLst></worksheet>"));
     let line = xml.find(r#"<x14:sparklineGroup lineWeight="1.25" displayEmptyCellsAs="gap" markers="1">"#).unwrap();
     let column =
-        xml.find(r#"<x14:sparklineGroup type="column" displayEmptyCellsAs="gap" high="1" negative="1" displayXAxis="1">"#).unwrap();
+        xml.find(r#"<x14:sparklineGroup type="column" manualMin="0" displayEmptyCellsAs="gap" high="1" negative="1" displayXAxis="1" minAxisType="custom">"#).unwrap();
     assert!(line < column);
     assert!(xml.contains("<x14:colorSeries rgb=\"FF7D1A22\"/><x14:colorNegative rgb=\"FFC00000\"/>"));
     assert!(xml.contains("<x14:sparkline><xm:f>'Month by month'!B3:E3</xm:f><xm:sqref>F3</xm:sqref></x14:sparkline>"));
