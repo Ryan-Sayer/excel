@@ -36,7 +36,7 @@ impl Color {
     /// Black.
     pub const BLACK: Color = Color(0);
 
-    fn argb(&self) -> String {
+    pub(crate) fn argb(&self) -> String {
         format!("FF{:06X}", self.0)
     }
 }

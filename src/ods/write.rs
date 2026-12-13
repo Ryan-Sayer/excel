@@ -64,6 +64,12 @@ fn check_supported(input: &Input<'_>) -> Result<()> {
         if !ws.conditional.is_empty() {
             return Err(no("conditional formatting", name));
         }
+        if !ws.scales.is_empty() {
+            return Err(no("data bars or colour scales", name));
+        }
+        if !ws.sparklines.is_empty() {
+            return Err(no("sparklines", name));
+        }
         if !ws.validations.is_empty() {
             return Err(no("data validation", name));
         }

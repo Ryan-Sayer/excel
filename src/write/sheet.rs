@@ -633,6 +633,8 @@ pub struct Worksheet {
     pub(crate) hidden: bool,
     pub(crate) tables: Vec<Table>,
     pub(crate) conditional: Vec<ConditionalFormat>,
+    pub(crate) scales: Vec<super::sparkline::ScaleFormat>,
+    pub(crate) sparklines: Vec<super::sparkline::Sparklines>,
     pub(crate) validations: Vec<DataValidation>,
     pub(crate) merges: Vec<Area>,
     pub(crate) gridlines: bool,
@@ -668,6 +670,8 @@ impl Worksheet {
             hidden: false,
             tables: Vec::new(),
             conditional: Vec::new(),
+            scales: Vec::new(),
+            sparklines: Vec::new(),
             validations: Vec::new(),
             merges: Vec::new(),
             gridlines: true,
@@ -1058,6 +1062,63 @@ impl Worksheet {
         };
         self.conditional.push(ConditionalFormat { areas: areas.to_vec(), rule, format, stop: false });
         self
+    }
+
+    /// A data bar in each cell of the areas, as long as its value is against the smallest and largest
+    /// in them, in `colour`.
+    ///
+    /// ```
+    /// use excel::Area;
+    /// use excel::write::{Color, Workbook};
+    ///
+    /// let mut book = Workbook::new();
+    /// let id = book.add_sheet("Paid")?;
+    /// book.sheet(id).data_bars(&[Area::new(1, 2, 20, 2)], Color::hex("#7D1A22"));
+    /// # Ok::<(), excel::Error>(())
+    /// ```
+    pub fn data_bars(&mut self, areas: &[Area], colour: super::Color) -> &mut Self {
+        self.scales.push(super::sparkline::ScaleFormat { areas: areas.to_vec(), scale: super::sparkline::Scale::Bars(colour) });
+        self
+    }
+
+    /// Fills each cell of the areas with a colour for its value: the lowest in the first of `colours`,
+    /// the highest in the last, and with three colours the middle value (the 50th percentile) in the
+    /// second. Two or three colours; any other number is refused.
+    ///
+    /// ```
+    /// use excel::Area;
+    /// use excel::write::{Color, Workbook};
+    ///
+    /// let mut book = Workbook::new();
+    /// let id = book.add_sheet("Months")?;
+    /// let (white, green) = (Color::WHITE, Color::hex("#63BE7B"));
+    /// book.sheet(id).colour_scale(&[Area::new(1, 1, 20, 12)], &[white, green])?;
+    /// # Ok::<(), excel::Error>(())
+    /// ```
+    pub fn colour_scale(&mut self, areas: &[Area], colours: &[super::Color]) -> Result<&mut Self> {
+        if !(2..=3).contains(&colours.len()) {
+            return Err(Error::Invalid(format!("a colour scale takes two or three colours, not {}", colours.len())));
+        }
+        self.scales
+            .push(super::sparkline::ScaleFormat { areas: areas.to_vec(), scale: super::sparkline::Scale::Colours(colours.to_vec()) });
+        Ok(self)
+    }
+
+    /// Adds a group of [`Sparklines`](super::Sparklines): small charts, each inside one cell. Every
+    /// cell must be on the sheet's grid and hold at most one sparkline.
+    pub fn add_sparklines(&mut self, group: super::Sparklines) -> Result<&mut Self> {
+        for (row, col, values) in &group.cells {
+            check(*row, *col)?;
+            if values.is_empty() {
+                return Err(Error::Invalid("a sparkline needs the range its values come from".into()));
+            }
+            let taken = self.sparklines.iter().flat_map(|g| &g.cells).any(|(r, c, _)| r == row && c == col);
+            if taken {
+                return Err(Error::Invalid(format!("{} already has a sparkline", Area::new(*row, *col, *row, *col).name())));
+            }
+        }
+        self.sparklines.push(group);
+        Ok(self)
     }
 
     /// Adds a data validation rule. The limits on its texts are checked when the workbook is saved.
@@ -1609,6 +1670,9 @@ pub(crate) fn render_tail(ws: &Worksheet, p: &Prepared) -> Vec<u8> {
         }
         out.extend_from_slice(b"</conditionalFormatting>");
     }
+    for (index, scale) in ws.scales.iter().enumerate() {
+        scale.render(&mut out, ws.conditional.len() + index + 1);
+    }
     if !ws.validations.is_empty() {
         out.extend_from_slice(format!("<dataValidations count=\"{}\">", ws.validations.len()).as_bytes());
         for v in &ws.validations {
@@ -1631,6 +1695,7 @@ pub(crate) fn render_tail(ws: &Worksheet, p: &Prepared) -> Vec<u8> {
         }
         out.extend_from_slice(b"</tableParts>");
     }
+    super::sparkline::render_ext(&mut out, &ws.sparklines);
     out.extend_from_slice(b"</worksheet>");
     out
 }

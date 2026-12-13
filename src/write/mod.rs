@@ -45,6 +45,7 @@ mod format;
 mod image;
 mod page;
 mod sheet;
+mod sparkline;
 
 use std::path::Path;
 
@@ -56,6 +57,7 @@ pub use page::Paper;
 pub(crate) use sheet::{Cached, CellRec, Data};
 pub use sheet::{CellValue, DataValidation, Rule, Table, TableColumn, Worksheet};
 pub(crate) use sheet::{overlaps, valid_table_name};
+pub use sparkline::{SparklineKind, Sparklines};
 
 use crate::error::{Error, Result};
 use crate::escape::{escape, escape_into};

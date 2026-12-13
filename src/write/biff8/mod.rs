@@ -46,6 +46,12 @@ fn refuse_unsupported(wb: &Workbook) -> Result<()> {
         if !ws.conditional.is_empty() {
             return Err(refuse("conditional formatting", s));
         }
+        if !ws.scales.is_empty() {
+            return Err(refuse("data bars and colour scales", s));
+        }
+        if !ws.sparklines.is_empty() {
+            return Err(refuse("sparklines", s));
+        }
         if !ws.validations.is_empty() {
             return Err(refuse("data validation", s));
         }

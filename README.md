@@ -160,7 +160,7 @@ same `open`, `rows` and `range`.
   ask a password for (Agile encryption, AES-256). This is file encryption, the open password; it is not
   sheet or workbook protection.
 - **Write** new workbooks: formats, tables with calculated columns, dynamic-array formulas,
-  conditional formatting, data validation, frozen panes and column widths, hyperlinks (web, email,
+  conditional formatting, data bars, colour scales, sparklines, data validation, frozen panes and column widths, hyperlinks (web, email,
   file, or a place in the workbook), notes, filters on a plain range, rich text with several fonts in
   one cell, pictures (PNG, JPEG, GIF, sized from the file header) and charts (column, bar, line, pie,
   doughnut, scatter and area; plain, stacked or percent stacked). Big sheets are built and compressed
