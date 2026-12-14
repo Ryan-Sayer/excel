@@ -486,6 +486,11 @@ impl Workbook {
             let (cells, roles, shared, formulas) = ws.prepare(share);
             let mut empty_rows: Vec<u32> = ws.rows.keys().copied().filter(|r| cells.binary_search_by(|c| c.row.cmp(r)).is_err()).collect();
             empty_rows.sort_unstable();
+            // The last check before rows are written: each cell once, in row and column order, and no
+            // row both with cells and empty. (Sorting and merging above make this so.)
+            if !cells.windows(2).all(|w| (w[0].row, w[0].col) < (w[1].row, w[1].col)) || !empty_rows.windows(2).all(|w| w[0] < w[1]) {
+                return Err(Error::Invalid(format!("the cells of sheet {:?} are not in row and column order", ws.name)));
+            }
             prepared.push(Prepared {
                 empty_rows,
                 cells,

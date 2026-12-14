@@ -134,8 +134,10 @@ An append is refused ([`Error::Unsupported`](crate::Error::Unsupported) or
 [`Error::Invalid`](crate::Error::Invalid)) when:
 
 - the table has a **totals row** (adding rows above one is not supported yet);
-- there are **cells below the table**, in the table's columns, where the new rows would go: the
-  editor never writes over data that is in the way;
+- there are **values or formulas below the table**, in the table's columns, where the new rows would
+  go: the editor never writes over data that is in the way. Rows that are only formatted (a height, or
+  cells with a style and nothing in them, as Excel leaves under a table) are not in the way: the new
+  rows take their place;
 - the table already reaches the **last row** of the sheet;
 - a value is NaN or infinite, or text is over 32,767 characters;
 - the table or a column does not exist ([`Error::NoSuchTable`](crate::Error::NoSuchTable),
@@ -290,7 +292,8 @@ Excel first.
 | `.xls`, `.xlsb` and other non-`.xlsx` files | The editor works on the package parts of an `.xlsx`. |
 | Password-protected workbooks | They are encrypted; nothing inside can be read or changed. |
 | Appending under a **totals row** | Moving the totals row is not supported yet. |
-| Appending where **cells already are** | It would overwrite data you did not ask to change. |
+| Appending where **values or formulas already are** | It would overwrite data you did not ask to change. |
+| A sheet whose rows repeat or run backwards | Excel would offer to repair the file; the editor does not write it. |
 | Changing a **shared formula's master** | The other cells' formulas would change with it. |
 | A table or name **called what a table or name already is** | Excel would repair the file. |
 | A table over **another table, merged cells or the sheet's filter** | Excel does not allow it. |

@@ -7,6 +7,16 @@ bumps the minor number).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Editor:** appending to a table now takes over blank rows saved under it (a row with only a height, or
+  cells with a style and no value, as Excel leaves them) instead of refusing. A value or formula under
+  the table still stops the append.
+- **Editor and writer:** the last step before a sheet's rows are written checks that row numbers only
+  increase and that each cell sits in its row, in column order, once. A sheet that fails (an input with
+  repeated or backwards rows, for example) is an error and no file is written. Files that were already
+  fine come out byte for byte as before.
+
 ## [0.4.5] - 2026-12-13
 
 ### Added

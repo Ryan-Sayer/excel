@@ -716,8 +716,8 @@ impl Editor {
     /// - [`Error::NoSuchTable`] and [`Error::NoSuchColumn`] for names the workbook does not have.
     /// - [`Error::Invalid`] for a number that is not finite, text over 32,767 characters, or a table
     ///   that already reaches the last row of the sheet.
-    /// - [`Error::Unsupported`] if the table has a totals row; at save time, also if there are cells
-    ///   below the table where the new rows would go.
+    /// - [`Error::Unsupported`] if the table has a totals row; at save time, also if there are values
+    ///   or formulas below the table where the new rows would go (blank rows there are taken over).
     ///
     /// ```
     /// # use excel::{Area, Editor, TableAppend, write::{Table, TableColumn, Workbook as W}};
@@ -925,9 +925,12 @@ impl Editor {
             if index.rows.iter().any(|r| {
                 r.number > old_last
                     && r.number <= old_last + rows.len() as u32
-                    && index.row_has_cells_in(xml, r, table.area.first_col, table.area.last_col)
+                    && index.row_has_values_in(xml, r, table.area.first_col, table.area.last_col)
             }) {
-                return Err(Error::Unsupported(format!("there are cells below table {} where the new rows would go", table.name)));
+                return Err(Error::Unsupported(format!(
+                    "there are values below table {} where the new rows would go; clear them first",
+                    table.name
+                )));
             }
             let sheet_edits = edits.entry(table.sheet_part.clone()).or_default();
             for (k, row) in rows.iter().enumerate() {
@@ -1293,14 +1296,18 @@ impl RowIndex {
         self.rows.binary_search_by_key(&number, |r| r.number)
     }
 
-    fn row_has_cells_in(&self, xml: &[u8], row: &RowSpan, first: u16, last: u16) -> bool {
-        parse_cells(&xml[row.start..row.end]).iter().any(|c| (first..=last).contains(&c.col))
+    /// A row has something in `first..=last` that an append must not write over: a value or a
+    /// formula. Cells that only carry a style are blank, and the new row takes their place.
+    fn row_has_values_in(&self, xml: &[u8], row: &RowSpan, first: u16, last: u16) -> bool {
+        parse_cells(&xml[row.start..row.end]).iter().any(|c| c.has_value && (first..=last).contains(&c.col))
     }
 }
 
 /// A cell as found in the sheet XML.
 #[derive(Debug, Clone)]
 struct FoundCell {
+    /// The row in the cell's own reference, when it has one.
+    row: Option<u32>,
     col: u16,
     start: usize,
     end: usize,
@@ -1308,6 +1315,8 @@ struct FoundCell {
     cm: Option<String>,
     formula: Option<String>,
     shared_si: Option<u32>,
+    /// It holds a value or a formula; a cell with only a style is blank.
+    has_value: bool,
 }
 
 /// The `<c>` elements of one row's XML, with their byte spans relative to `row`.
@@ -1320,15 +1329,22 @@ fn parse_cells(row: &[u8]) -> Vec<FoundCell> {
         match r.next() {
             Event::Start(t) | Event::Empty(t) if t.local_name() == b"c" => {
                 let empty = matches!(row.get(r.position().wrapping_sub(2)), Some(b'/'));
-                let col = t.attr(b"r").and_then(|a| crate::cell::parse_cell_bytes(a).map(|(_, c)| c)).unwrap_or(next_col);
+                let at = t.attr(b"r").and_then(crate::cell::parse_cell_bytes);
+                let (row_of, col) = (at.map(|(r, _)| r), at.map_or(next_col, |(_, c)| c));
                 next_col = col + 1;
                 let style = t.attr(b"s").and_then(|v| std::str::from_utf8(v).ok()?.parse().ok()).unwrap_or(0);
                 let cm = t.attr_str(b"cm").map(|c| c.into_owned());
                 let mut formula = None;
                 let mut shared_si = None;
+                let mut has_value = false;
                 if !empty {
                     loop {
                         match r.next() {
+                            Event::Start(v) if matches!(v.local_name(), b"v" | b"is") => {
+                                has_value = true;
+                                r.skip_element();
+                            }
+                            Event::Empty(v) if matches!(v.local_name(), b"v" | b"is") => has_value = true,
                             Event::Start(f) if f.local_name() == b"f" => {
                                 if f.attr(b"t") == Some(b"shared") {
                                     shared_si = f.attr(b"si").and_then(|v| std::str::from_utf8(v).ok()?.parse().ok());
@@ -1348,7 +1364,8 @@ fn parse_cells(row: &[u8]) -> Vec<FoundCell> {
                         }
                     }
                 }
-                out.push(FoundCell { col, start: before, end: r.position(), style, cm, formula, shared_si });
+                has_value |= formula.is_some();
+                out.push(FoundCell { row: row_of, col, start: before, end: r.position(), style, cm, formula, shared_si, has_value });
             }
             Event::Eof => break,
             _ => {}
@@ -1574,6 +1591,13 @@ fn row_style_of(tag: &[u8]) -> Option<u32> {
 /// Rewrites the rows that change and leaves every other byte alone.
 fn splice_sheet(xml: &[u8], edits: &BTreeMap<u32, BTreeMap<u16, CellEdit>>, grows: &[(Area, u32)]) -> Result<Vec<u8>> {
     let index = RowIndex::build(xml)?;
+    // The rows already there must be in order, or the rows put among them cannot be.
+    if let Some(w) = index.rows.windows(2).find(|w| w[1].number <= w[0].number) {
+        return Err(crate::error::xml_error(
+            "worksheet",
+            format!("row {} comes after row {}: the rows of a sheet must be in increasing order", w[1].number + 1, w[0].number + 1),
+        ));
+    }
     let mut out: Vec<u8> = Vec::with_capacity(xml.len() + edits.len() * 400);
     let (mut min_row, mut max_row, mut min_col, mut max_col) = (u32::MAX, 0u32, u16::MAX, 0u16);
     for (&r, cells) in edits {
@@ -1597,6 +1621,7 @@ fn splice_sheet(xml: &[u8], edits: &BTreeMap<u32, BTreeMap<u16, CellEdit>>, grow
         out.extend_from_slice(b"sheetData>");
         for (&r, cells) in edits {
             new_row(&mut row_buf, r, cells, &prefix, &cols);
+            check_emitted_row(&row_buf, r)?;
             out.extend_from_slice(&row_buf);
         }
         out.extend_from_slice(b"</");
@@ -1612,6 +1637,7 @@ fn splice_sheet(xml: &[u8], edits: &BTreeMap<u32, BTreeMap<u16, CellEdit>>, grow
                 let span = index.rows[i];
                 out.extend_from_slice(&xml[cursor..span.start]);
                 rewrite_row(&mut row_buf, &xml[span.start..span.end], r, cells, &prefix, &cols)?;
+                check_emitted_row(&row_buf, r)?;
                 out.extend_from_slice(&row_buf);
                 cursor = span.end;
             }
@@ -1619,6 +1645,7 @@ fn splice_sheet(xml: &[u8], edits: &BTreeMap<u32, BTreeMap<u16, CellEdit>>, grow
                 let at = index.rows.get(i).map_or(index.data_end, |s| s.start);
                 out.extend_from_slice(&xml[cursor..at]);
                 new_row(&mut row_buf, r, cells, &prefix, &cols);
+                check_emitted_row(&row_buf, r)?;
                 out.extend_from_slice(&row_buf);
                 cursor = at;
             }
@@ -1631,6 +1658,26 @@ fn splice_sheet(xml: &[u8], edits: &BTreeMap<u32, BTreeMap<u16, CellEdit>>, grow
     out.extend_from_slice(&tail[..data_end_rel]);
     out.extend_from_slice(&stretch_sqrefs(&tail[data_end_rel..], grows));
     Ok(out)
+}
+
+/// The last check on every row this module writes: its cells sit in that row, in increasing column
+/// order, none twice. A row that fails is refused, since Excel would offer to repair the file.
+fn check_emitted_row(row: &[u8], r: u32) -> Result<()> {
+    let mut last: Option<u16> = None;
+    for c in parse_cells(row) {
+        if c.row.is_some_and(|cell_row| cell_row != r) || last.is_some_and(|l| c.col <= l) {
+            return Err(crate::error::xml_error(
+                "worksheet",
+                format!(
+                    "row {} would be written with cell {} out of place (cells must be in this row, in column order, none twice)",
+                    r + 1,
+                    crate::cell::cell_name(r, c.col)
+                ),
+            ));
+        }
+        last = Some(c.col);
+    }
+    Ok(())
 }
 
 fn new_row(out: &mut Vec<u8>, r: u32, cells: &BTreeMap<u16, CellEdit>, prefix: &[u8], cols: &[(u16, u16, u32)]) {
@@ -1880,5 +1927,69 @@ mod tests {
             String::from_utf8(full_calc_on_load(b"<workbook><sheets></sheets></workbook>")).unwrap(),
             "<workbook><sheets></sheets><calcPr fullCalcOnLoad=\"1\"/></workbook>"
         );
+    }
+
+    fn text_edit(text: &str) -> CellEdit {
+        CellEdit { value: NewValue::Text(text.into()), style: Some(0), cm: None, stored: None }
+    }
+
+    fn sheet(rows: &str) -> Vec<u8> {
+        format!("<worksheet><dimension ref=\"A1:B9\"/><sheetData>{rows}</sheetData></worksheet>").into_bytes()
+    }
+
+    fn count(haystack: &[u8], needle: &str) -> usize {
+        memmem::find_iter(haystack, needle.as_bytes()).count()
+    }
+
+    #[test]
+    fn blank_rows_are_filled_not_repeated() {
+        let xml = sheet(
+            r#"<row r="1"><c r="A1"><v>1</v></c></row><row r="2" spans="1:2" ht="15"/><row r="3" spans="1:2" ht="15"><c r="A3" s="4"/></row>"#,
+        );
+        let mut edits = BTreeMap::new();
+        edits.insert(1, BTreeMap::from([(0u16, text_edit("x")), (1u16, text_edit("y"))]));
+        edits.insert(2, BTreeMap::from([(0u16, text_edit("z"))]));
+        let out = splice_sheet(&xml, &edits, &[]).unwrap();
+        assert_eq!(count(&out, "<row r=\"2\""), 1, "{}", String::from_utf8_lossy(&out));
+        assert_eq!(count(&out, "<row r=\"3\""), 1, "{}", String::from_utf8_lossy(&out));
+        assert_eq!(count(&out, "r=\"A3\""), 1, "{}", String::from_utf8_lossy(&out));
+        assert_eq!(count(&out, "r=\"A2\""), 1);
+        assert_eq!(count(&out, "r=\"B2\""), 1);
+    }
+
+    #[test]
+    fn a_sheet_with_repeated_or_backwards_rows_is_refused() {
+        let mut edits = BTreeMap::new();
+        edits.insert(6, BTreeMap::from([(0u16, text_edit("x"))]));
+        for rows in [r#"<row r="3"/><row r="3"/>"#, r#"<row r="5"/><row r="4"/>"#] {
+            let err = splice_sheet(&sheet(rows), &edits, &[]).unwrap_err();
+            assert!(matches!(err, Error::Xml { .. }), "{err}");
+            assert!(err.to_string().contains("increasing order"), "{err}");
+        }
+        assert!(splice_sheet(&sheet(r#"<row r="3"/><row r="4"/>"#), &edits, &[]).is_ok());
+    }
+
+    #[test]
+    fn a_row_with_cells_out_of_order_is_refused() {
+        let mut edits = BTreeMap::new();
+        edits.insert(2, BTreeMap::from([(5u16, text_edit("x"))]));
+        // Row 3 already holds C3 twice, and F3 before B3: rewriting it would carry that into the file.
+        for cells in [r#"<c r="C3"/><c r="C3"/>"#, r#"<c r="F3"/><c r="B3"/>"#] {
+            let xml = sheet(&format!(r#"<row r="3">{cells}</row>"#));
+            let mut e = BTreeMap::new();
+            e.insert(2, BTreeMap::from([(0u16, text_edit("x"))]));
+            let err = splice_sheet(&xml, &e, &[]).unwrap_err();
+            assert!(matches!(err, Error::Xml { .. }), "{err}");
+        }
+        assert!(splice_sheet(&sheet(r#"<row r="3"><c r="B3"/><c r="C3"/></row>"#), &edits, &[]).is_ok());
+    }
+
+    #[test]
+    fn emitted_rows_are_checked_for_place_and_order() {
+        assert!(check_emitted_row(br#"<row r="4"><c r="A4"/><c r="C4"/></row>"#, 3).is_ok());
+        assert!(check_emitted_row(br#"<row r="4"/>"#, 3).is_ok());
+        assert!(check_emitted_row(br#"<row r="4"><c r="B4"/><c r="B4"/></row>"#, 3).is_err());
+        assert!(check_emitted_row(br#"<row r="4"><c r="C4"/><c r="A4"/></row>"#, 3).is_err());
+        assert!(check_emitted_row(br#"<row r="4"><c r="A5"/></row>"#, 3).is_err());
     }
 }

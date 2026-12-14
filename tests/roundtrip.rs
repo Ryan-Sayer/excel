@@ -122,3 +122,59 @@ fn rows_below_a_table_block_an_append() {
     ed.append("T", TableAppend::new().set("x", 2.0)).unwrap();
     assert!(ed.to_bytes().is_err());
 }
+
+/// A table with two data rows, then `below` writes whatever sits under it.
+fn table_with_below(below: impl FnOnce(&mut excel::write::Worksheet, excel::write::FormatId)) -> Vec<u8> {
+    let mut wb = Writer::new();
+    let money = wb.add_format(Format::new().num_format("#,##0.00"));
+    let s = wb.add_sheet("S").unwrap();
+    let sheet = wb.sheet(s);
+    sheet
+        .add_table(Table::new("T", Area::new(0, 0, 2, 1), vec![TableColumn::new("Name"), TableColumn::new("Amount").format(money)]))
+        .unwrap();
+    sheet.write(1, 0, "One", None).unwrap().write(1, 1, 1.0, Some(money)).unwrap();
+    sheet.write(2, 0, "Two", None).unwrap().write(2, 1, 2.0, Some(money)).unwrap();
+    below(sheet, money);
+    wb.to_bytes().unwrap()
+}
+
+#[test]
+fn blank_rows_under_a_table_are_taken_over_by_an_append() {
+    // Rows 4 and 5 are Excel's leftovers under a table: one with only a height, one with styled blank cells.
+    let bytes = table_with_below(|s, money| {
+        s.set_row_height(3, 15.0);
+        s.write(4, 0, excel::write::CellValue::Blank, Some(money))
+            .unwrap()
+            .write(4, 1, excel::write::CellValue::Blank, Some(money))
+            .unwrap();
+        s.write(4, 5, "beside the table", None).unwrap();
+    });
+    let mut ed = Editor::from_bytes(bytes).unwrap();
+    ed.append("T", TableAppend::new().set("Name", "Three").set("Amount", 3.0)).unwrap();
+    ed.append("T", TableAppend::new().set("Name", "Four").set("Amount", 4.0)).unwrap();
+    let book = Workbook::from_bytes(ed.to_bytes().unwrap()).unwrap();
+    assert_eq!(book.table("T").unwrap().area, Area::new(0, 0, 4, 1));
+    let range = book.range("S").unwrap();
+    assert_eq!(range.get(3, 0), Value::Text("Three"));
+    assert_eq!(range.get(3, 1), Value::Number(3.0));
+    assert_eq!(range.get(4, 0), Value::Text("Four"));
+    assert_eq!(range.get(4, 1), Value::Number(4.0));
+    // what sat beside the table in that row is still there
+    assert_eq!(range.get(4, 5), Value::Text("beside the table"));
+}
+
+#[test]
+fn a_value_under_a_table_still_blocks_an_append() {
+    let bytes = table_with_below(|s, money| {
+        s.write(3, 0, excel::write::CellValue::Blank, Some(money)).unwrap();
+        s.write(4, 1, 99.0, None).unwrap();
+    });
+    let mut ed = Editor::from_bytes(bytes.clone()).unwrap();
+    ed.append("T", TableAppend::new().set("Name", "Three")).unwrap();
+    assert!(ed.to_bytes().is_ok(), "row 5 is out of reach of one new row");
+    let mut ed = Editor::from_bytes(bytes).unwrap();
+    ed.append("T", TableAppend::new().set("Name", "Three")).unwrap();
+    ed.append("T", TableAppend::new().set("Name", "Four")).unwrap();
+    let err = ed.to_bytes().unwrap_err();
+    assert!(matches!(err, excel::Error::Unsupported(ref m) if m.contains("values below table T")), "{err}");
+}
