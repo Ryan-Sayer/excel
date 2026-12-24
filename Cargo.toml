@@ -6,7 +6,7 @@ exclude = ["fuzz", "bench"]
 
 [package]
 name = "excel"
-version = "0.4.5"
+version = "0.4.6"
 edition = "2024"
 rust-version = "1.88"
 description = "Read, write and edit Excel workbooks (.xlsx, .xlsm, .xlsb, .xls) in pure Rust, and read and write .ods and CSV. Edits keep everything else in the file untouched."

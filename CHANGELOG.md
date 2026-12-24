@@ -7,6 +7,8 @@ bumps the minor number).
 
 ## [Unreleased]
 
+## [0.4.6] - 2026-12-24
+
 ### Changed
 
 - **Reading `.xlsx`:** a sheet is parsed straight into its grid, a big shared string table is read by
@@ -353,7 +355,8 @@ First release, published as `excel`.
   module; the `cell` module and `Area`; `is_open_in_excel`.
 - Dual licence, MIT or Apache-2.0.
 
-[Unreleased]: https://github.com/Ryan-Sayer/excel/compare/v0.4.5...HEAD
+[Unreleased]: https://github.com/Ryan-Sayer/excel/compare/v0.4.6...HEAD
+[0.4.6]: https://github.com/Ryan-Sayer/excel/compare/v0.4.5...v0.4.6
 [0.4.5]: https://github.com/Ryan-Sayer/excel/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/Ryan-Sayer/excel/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/Ryan-Sayer/excel/compare/v0.4.2...v0.4.3
