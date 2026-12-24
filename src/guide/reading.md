@@ -97,7 +97,7 @@ much memory they use and how they are shaped.
 | | Shape | Memory | Best for |
 | --- | --- | --- | --- |
 | [`rows`](crate::Workbook::rows) | A stream of [`Row`](crate::Row)s, one at a time | Flat, however big the sheet | Huge sheets, one pass, "find the first match", totals |
-| [`range`](crate::Workbook::range) | A [`Range`](crate::Range): the whole sheet as a grid | About 20 bytes for each cell in the used area | Sheets that fit in memory, random access, looking up `(row, col)` |
+| [`range`](crate::Workbook::range) | A [`Range`](crate::Range): the whole sheet as a grid | About 13 bytes for each cell in the used area | Sheets that fit in memory, random access, looking up `(row, col)` |
 | [`range_in`](crate::Workbook::range_in) | A `Range` of just the area you name | Only that area | Part of a big sheet |
 
 ### Streaming with `rows`

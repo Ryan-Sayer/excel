@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::io::Read;
 
-use memchr::{memchr, memchr3, memmem};
+use memchr::{memchr, memchr3, memmem, memrchr};
 
 use super::styles::Styles;
 use super::{Value, Workbook};
@@ -15,6 +15,7 @@ use crate::xml::{Event, Reader, local, unescape, unescape_ooxml};
 use crate::zip::PartReader;
 
 const WINDOW: usize = 1 << 20;
+const FIRST_WINDOW: usize = 1 << 16;
 
 /// A cell's value as held while its row is being read.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -170,6 +171,182 @@ fn parse_u32(v: &[u8]) -> Option<u32> {
     u32::try_from(n).ok()
 }
 
+/// A cell written the plain way nearly every program writes it: see [`plain_cell`].
+struct PlainCell<'b> {
+    /// The column, when the cell has an address.
+    col: Option<u16>,
+    style: u32,
+    kind: Kind,
+    /// What is between `<v>` and `</v>`; `None` for a cell with nothing in it.
+    value: Option<&'b [u8]>,
+    /// Where the cell ends.
+    end: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Number,
+    Shared,
+    Text,
+    Bool,
+    Error,
+}
+
+/// Reads `<c r="B7" s="3" t="s"><v>12</v></c>` in one pass over its bytes, from the `<` at `at`. The
+/// attributes may come in any order or be left out, and with `skip_formulas` a plain `<f>` before the
+/// value is stepped over. Anything else at all (a prefix, single quotes, other attributes or elements,
+/// an odd address, empty values) gives `None`, and the caller reads the cell the thorough way.
+#[inline]
+fn plain_cell(b: &[u8], at: usize, skip_formulas: bool) -> Option<PlainCell<'_>> {
+    let mut i = at + 2;
+    let mut cell = PlainCell { col: None, style: 0, kind: Kind::Number, value: None, end: 0 };
+    if !b[at..].starts_with(b"<c") {
+        return None;
+    }
+    loop {
+        match *b.get(i)? {
+            b'>' => break,
+            b'/' if b.get(i + 1) == Some(&b'>') => {
+                cell.end = i + 2;
+                return Some(cell);
+            }
+            b' ' => {}
+            _ => return None,
+        }
+        let &[name, b'=', b'"'] = b.get(i + 1..i + 4)? else { return None };
+        i += 4;
+        match name {
+            b'r' => {
+                let mut col = 0u32;
+                let from = i;
+                while let c @ b'A'..=b'Z' = *b.get(i)? {
+                    col = col * 26 + u32::from(c - b'A' + 1);
+                    i += 1;
+                    if i - from > 3 {
+                        return None;
+                    }
+                }
+                let digits = i;
+                let mut row = 0u32;
+                while let c @ b'0'..=b'9' = *b.get(i)? {
+                    row = row * 10 + u32::from(c - b'0');
+                    i += 1;
+                    if i - digits > 7 {
+                        return None;
+                    }
+                }
+                if col == 0 || col > u32::from(crate::cell::MAX_COL) + 1 || row == 0 || row > crate::cell::MAX_ROW + 1 {
+                    return None;
+                }
+                cell.col = Some((col - 1) as u16);
+            }
+            b's' => {
+                let from = i;
+                let mut n = 0u32;
+                while let c @ b'0'..=b'9' = *b.get(i)? {
+                    n = n * 10 + u32::from(c - b'0');
+                    i += 1;
+                    if i - from > 8 {
+                        return None;
+                    }
+                }
+                if i == from {
+                    return None;
+                }
+                cell.style = n;
+            }
+            b't' => {
+                let rest = &b[i..];
+                let (kind, len) = if rest.starts_with(b"s\"") {
+                    (Kind::Shared, 1)
+                } else if rest.starts_with(b"str\"") {
+                    (Kind::Text, 3)
+                } else if rest.starts_with(b"b\"") {
+                    (Kind::Bool, 1)
+                } else if rest.starts_with(b"n\"") {
+                    (Kind::Number, 1)
+                } else if rest.starts_with(b"e\"") {
+                    (Kind::Error, 1)
+                } else {
+                    return None;
+                };
+                cell.kind = kind;
+                i += len;
+            }
+            _ => return None,
+        }
+        if *b.get(i)? != b'"' {
+            return None;
+        }
+        i += 1;
+    }
+    i += 1;
+    if skip_formulas && b[i..].starts_with(b"<f") && matches!(b.get(i + 2), Some(b'>' | b' ' | b'/')) {
+        let gt = tag_end(b, i)?;
+        i = gt + 1;
+        if b[gt - 1] != b'/' {
+            i += memchr(b'<', &b[i..])?;
+            if !b[i..].starts_with(b"</f>") {
+                return None;
+            }
+            i += 4;
+        }
+    }
+    if !b[i..].starts_with(b"<v>") {
+        return None;
+    }
+    i += 3;
+    let from = i;
+    // Values are short: a plain loop finds the end sooner than a vector search sets up.
+    if cell.kind == Kind::Text {
+        i += memchr(b'<', &b[i..])?;
+    } else {
+        while *b.get(i)? != b'<' {
+            i += 1;
+        }
+    }
+    if i == from || !b[i..].starts_with(b"</v></c>") {
+        return None;
+    }
+    cell.value = Some(&b[from..i]);
+    cell.end = i + 8;
+    Some(cell)
+}
+
+/// A number as text, read exactly as `str::parse::<f64>` reads it. Up to 15 digits with a short
+/// fraction are exact as a whole number divided by an exact power of ten, which rounds once.
+#[inline]
+fn parse_number(v: &[u8]) -> Option<f64> {
+    const POW10: [f64; 16] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15];
+    let (negative, digits) = match v {
+        [b'-', rest @ ..] => (true, rest),
+        _ => (false, v),
+    };
+    if (1..=16).contains(&digits.len()) {
+        let (mut n, mut seen, mut point) = (0u64, 0usize, None);
+        let mut plain = true;
+        for (i, &c) in digits.iter().enumerate() {
+            match c {
+                b'0'..=b'9' => {
+                    n = n * 10 + u64::from(c - b'0');
+                    seen += 1;
+                }
+                b'.' if point.is_none() => point = Some(i),
+                _ => {
+                    plain = false;
+                    break;
+                }
+            }
+        }
+        if plain && (1..=15).contains(&seen) {
+            let fraction = point.map_or(0, |p| digits.len() - p - 1);
+            let x = if fraction == 0 { n as f64 } else { n as f64 / POW10[fraction] };
+            return Some(if negative { -x } else { x });
+        }
+    }
+    std::str::from_utf8(v).ok()?.parse().ok()
+}
+
 impl<'s> RowParser<'s> {
     pub fn new(styles: &'s Styles, prefix: Vec<u8>, want_formulas: bool) -> Self {
         RowParser {
@@ -203,7 +380,12 @@ impl<'s> RowParser<'s> {
         let bad = || xml_error("worksheet", "a row could not be read");
         let row_end = tag_end(b, 0).ok_or_else(bad)?;
         let row_tag = &b[..row_end];
-        let index = match memmem::find(row_tag, b" r=\"") {
+        let found = if row_tag.get(self.prefix.len() + 4..self.prefix.len() + 8) == Some(b" r=\"") {
+            Some(self.prefix.len() + 4) // where it nearly always is
+        } else {
+            memmem::find(row_tag, b" r=\"")
+        };
+        let index = match found {
             Some(at) => {
                 let s = at + 4;
                 let e = s + memchr(b'"', &row_tag[s..]).ok_or_else(bad)?;
@@ -220,8 +402,37 @@ impl<'s> RowParser<'s> {
         }
         let mut pos = row_end + 1;
         let mut next_col: u16 = 0;
-        while let Some(off) = memchr(b'<', &b[pos..]) {
-            let at = pos + off;
+        // Files written by hand sometimes list cells out of order.
+        let mut in_order = true;
+        let plain = self.prefix.is_empty();
+        loop {
+            // Cells nearly always follow each other directly.
+            let at = match b.get(pos) {
+                Some(b'<') => pos,
+                Some(_) => match memchr(b'<', &b[pos..]) {
+                    Some(off) => pos + off,
+                    None => break,
+                },
+                None => break,
+            };
+            if plain && let Some(c) = plain_cell(b, at, !self.want_formulas) {
+                pos = c.end;
+                let col = c.col.unwrap_or(next_col);
+                next_col = col.saturating_add(1);
+                let slot = match (c.kind, c.value) {
+                    (_, None) => Slot::Empty,
+                    (Kind::Number, Some(v)) => self.number(v, c.style),
+                    (Kind::Shared, Some(v)) => parse_u32(v.trim_ascii()).map_or(Slot::Empty, Slot::Shared),
+                    (Kind::Text, Some(v)) => self.keep_text(&unescape_ooxml(unescape(v))),
+                    (Kind::Bool, Some(v)) => boolean(v),
+                    (Kind::Error, Some(v)) => error(v),
+                };
+                if slot != Slot::Empty || c.style != 0 {
+                    in_order &= self.cells.last().is_none_or(|last| last.col < col);
+                    self.cells.push(RawCell { col, slot, style: c.style, formula: None });
+                }
+                continue;
+            }
             if !self.opens(b, at, b"c") {
                 if b.get(at + 1) == Some(&b'/') {
                     break; // </row>
@@ -316,33 +527,26 @@ impl<'s> RowParser<'s> {
                     }
                 }
             }
-            let slot =
-                match kind {
-                    b"s" => value_raw.and_then(|v| parse_u32(v.trim_ascii())).map_or(Slot::Empty, Slot::Shared),
-                    b"str" => match value_raw {
-                        Some(v) => self.keep_text(&unescape_ooxml(unescape(v))),
-                        None => Slot::Empty,
-                    },
-                    b"inlineStr" => match (inline.take(), value_raw) {
-                        (Some(s), _) => self.keep_text(&s),
-                        // Some writers put the text in a `<v>` instead of an `<is>`.
-                        (None, Some(v)) => self.keep_text(&unescape_ooxml(unescape(v))),
-                        (None, None) => Slot::Empty,
-                    },
-                    b"b" => value_raw
-                        .map_or(Slot::Empty, |v| Slot::Bool(v.trim_ascii() == b"1" || v.trim_ascii().eq_ignore_ascii_case(b"true"))),
-                    b"e" => value_raw
-                        .map_or(Slot::Empty, |v| Slot::Error(std::str::from_utf8(v).map_or(CellError::Value, CellError::from_file))),
-                    b"d" => match value_raw.and_then(|v| crate::date::parse_iso(std::str::from_utf8(v).ok()?.trim())) {
-                        Some(serial) => Slot::Date(serial),
-                        None => Slot::Empty,
-                    },
-                    _ => match value_raw.and_then(|v| std::str::from_utf8(v.trim_ascii()).ok()?.parse::<f64>().ok()) {
-                        Some(n) if self.styles.is_date(style) => Slot::Date(n),
-                        Some(n) => Slot::Number(n),
-                        None => Slot::Empty,
-                    },
-                };
+            let slot = match kind {
+                b"s" => value_raw.and_then(|v| parse_u32(v.trim_ascii())).map_or(Slot::Empty, Slot::Shared),
+                b"str" => match value_raw {
+                    Some(v) => self.keep_text(&unescape_ooxml(unescape(v))),
+                    None => Slot::Empty,
+                },
+                b"inlineStr" => match (inline.take(), value_raw) {
+                    (Some(s), _) => self.keep_text(&s),
+                    // Some writers put the text in a `<v>` instead of an `<is>`.
+                    (None, Some(v)) => self.keep_text(&unescape_ooxml(unescape(v))),
+                    (None, None) => Slot::Empty,
+                },
+                b"b" => value_raw.map_or(Slot::Empty, boolean),
+                b"e" => value_raw.map_or(Slot::Empty, error),
+                b"d" => match value_raw.and_then(|v| crate::date::parse_iso(std::str::from_utf8(v).ok()?.trim())) {
+                    Some(serial) => Slot::Date(serial),
+                    None => Slot::Empty,
+                },
+                _ => value_raw.map_or(Slot::Empty, |v| self.number(v, style)),
+            };
             if slot == Slot::Empty && formula.is_none() && style == 0 {
                 continue;
             }
@@ -351,14 +555,24 @@ impl<'s> RowParser<'s> {
                 self.formulas.push_str(&f);
                 (s, f.len() as u32)
             });
+            in_order &= self.cells.last().is_none_or(|last| last.col < col);
             self.cells.push(RawCell { col, slot, style, formula });
         }
-        // Files written by hand sometimes list cells out of order; lookups need them sorted.
-        if self.cells.windows(2).any(|w| w[0].col >= w[1].col) {
+        if !in_order {
+            // Lookups need them sorted.
             self.cells.sort_by_key(|c| c.col);
             self.cells.dedup_by_key(|c| c.col);
         }
         Ok(index)
+    }
+
+    #[inline]
+    fn number(&self, v: &[u8], style: u32) -> Slot {
+        match parse_number(v.trim_ascii()) {
+            Some(n) if self.styles.is_date(style) => Slot::Date(n),
+            Some(n) => Slot::Number(n),
+            None => Slot::Empty,
+        }
     }
 
     fn keep_text(&mut self, s: &str) -> Slot {
@@ -382,6 +596,15 @@ impl<'s> RowParser<'s> {
             (_, _, text) => text.filter(|t| !t.is_empty()),
         }
     }
+}
+
+fn boolean(v: &[u8]) -> Slot {
+    let v = v.trim_ascii();
+    Slot::Bool(v == b"1" || v.eq_ignore_ascii_case(b"true"))
+}
+
+fn error(v: &[u8]) -> Slot {
+    Slot::Error(std::str::from_utf8(v).map_or(CellError::Value, CellError::from_file))
 }
 
 fn read_inline(r: &mut Reader<'_>, out: &mut String) {
@@ -446,30 +669,41 @@ pub struct Rows<'wb> {
     xls: Option<(usize, usize, usize)>,
     /// For an `.xlsb` sheet: the record reader that hands out its rows.
     xlsb: Option<Box<crate::xlsb::sheet::SheetReader<'wb>>>,
+    /// How much of the sheet XML to read in next: little at first (reading may stop early), then more.
+    window: usize,
+    /// The most to read in at a time.
+    max_window: usize,
     buf: Vec<u8>,
     start: usize,
     eof: bool,
     phase: Phase,
     row_open: Vec<u8>,
-    row_close: Vec<u8>,
+    /// Finds `</row>` (kept, as making one costs more than most searches).
+    row_close: memmem::Finder<'static>,
     parser: RowParser<'wb>,
     dimension: Option<crate::cell::Area>,
 }
 
 impl<'wb> Rows<'wb> {
-    pub(crate) fn new(workbook: &'wb Workbook, part: String, source: PartReader<'wb>) -> Self {
+    /// `size` is the part's size unpacked, as the package states it: a small sheet gets a small window,
+    /// since setting up a big one costs more than reading a few rows. (A wrong size only changes how
+    /// much is read at a time.)
+    pub(crate) fn new(workbook: &'wb Workbook, part: String, source: PartReader<'wb>, size: u64) -> Self {
+        let window = usize::try_from(size).unwrap_or(WINDOW).saturating_add(64).clamp(16 << 10, WINDOW);
         Rows {
+            window: window.min(FIRST_WINDOW),
+            max_window: window,
             workbook,
             part,
             source: Some(source),
             xls: None,
             xlsb: None,
-            buf: Vec::with_capacity(WINDOW * 2),
+            buf: Vec::new(),
             start: 0,
             eof: false,
             phase: Phase::Header,
             row_open: b"<row".to_vec(),
-            row_close: b"</row>".to_vec(),
+            row_close: memmem::Finder::new(b"</row>"),
             parser: RowParser::new(&workbook.styles, Vec::new(), false),
             dimension: None,
         }
@@ -483,12 +717,14 @@ impl<'wb> Rows<'wb> {
             source: None,
             xls: Some((sheet, 0, 0)),
             xlsb: None,
+            window: WINDOW,
+            max_window: WINDOW,
             buf: Vec::new(),
             start: 0,
             eof: true,
             phase: Phase::Done,
             row_open: Vec::new(),
-            row_close: Vec::new(),
+            row_close: memmem::Finder::new(b""),
             parser: RowParser::new(&workbook.styles, Vec::new(), false),
             dimension: None,
         }
@@ -502,12 +738,14 @@ impl<'wb> Rows<'wb> {
             source: None,
             xls: None,
             xlsb: Some(Box::new(crate::xlsb::sheet::SheetReader::new(source))),
+            window: WINDOW,
+            max_window: WINDOW,
             buf: Vec::new(),
             start: 0,
             eof: true,
             phase: Phase::Done,
             row_open: Vec::new(),
-            row_close: Vec::new(),
+            row_close: memmem::Finder::new(b""),
             parser: RowParser::new(&workbook.styles, Vec::new(), false),
             dimension: None,
         }
@@ -515,6 +753,10 @@ impl<'wb> Rows<'wb> {
 
     pub(crate) fn workbook_ref(&self) -> &'wb Workbook {
         self.workbook
+    }
+
+    pub(crate) fn part(&self) -> &str {
+        &self.part
     }
 
     pub(crate) fn prefix(&self) -> &[u8] {
@@ -570,6 +812,13 @@ impl<'wb> Rows<'wb> {
         Ok(got > 0)
     }
 
+    /// Reads the next window in, and makes the one after it bigger.
+    fn fill_window(&mut self) -> Result<bool> {
+        let want = self.window;
+        self.window = (want * 2).min(self.max_window);
+        self.fill(want)
+    }
+
     fn find_sheet_data(&mut self) -> Result<bool> {
         loop {
             let window = &self.buf[self.start..];
@@ -585,7 +834,7 @@ impl<'wb> Rows<'wb> {
                     }
                 }
                 let Some(close) = memchr(b'>', &self.buf[abs..]) else {
-                    if !self.fill(WINDOW)? {
+                    if !self.fill_window()? {
                         return Ok(false);
                     }
                     continue;
@@ -593,13 +842,13 @@ impl<'wb> Rows<'wb> {
                 let self_closing = self.buf[abs + close - 1] == b'/';
                 self.start = abs + close + 1;
                 self.row_open = [b"<".as_slice(), &prefix, b"row"].concat();
-                self.row_close = [b"</".as_slice(), &prefix, b"row>"].concat();
+                self.row_close = row_close(&prefix);
                 self.parser.prefix = prefix;
                 return Ok(!self_closing);
             }
             // Keep a little of the tail in case the name straddles two windows.
             self.start = self.buf.len().saturating_sub(16).max(self.start);
-            if !self.fill(WINDOW)? {
+            if !self.fill_window()? {
                 return Ok(false);
             }
         }
@@ -692,39 +941,77 @@ impl<'wb> Rows<'wb> {
         Ok(Some(Row { index, cells: &x.sink.cells, text: &x.sink.text, formulas: &x.sink.formulas, workbook }))
     }
 
+    /// Reads the part from here on out of `source`, which must give it from the beginning. Only before
+    /// anything has been read.
+    pub(crate) fn set_source(&mut self, source: PartReader<'wb>) {
+        self.source = Some(source);
+    }
+
+    /// Reads what is left of the part and drops it, for a source that checks the whole.
+    pub(crate) fn drain(&mut self) -> Result<()> {
+        if let Some(source) = self.source.as_mut() {
+            std::io::copy(source, &mut std::io::sink()).map_err(|e| xml_error(&self.part, e))?;
+        }
+        Ok(())
+    }
+
+    /// Finds where the rows start, so that [`dimension`](Rows::dimension) and the prefix are known.
+    pub(crate) fn start(&mut self) -> Result<()> {
+        self.ensure_rows_phase().map(|_| ())
+    }
+
     /// The next run of whole rows, about `size` bytes of XML, for parsing elsewhere. `None` at the end.
-    pub(crate) fn next_chunk(&mut self, size: usize) -> Result<Option<Vec<u8>>> {
+    /// It is put in `into`, a buffer to use again (its contents don't matter).
+    ///
+    /// The end of the rows is looked for after the last whole row only. With `thorough` it is looked for
+    /// from the front, for a part that has things called `row` after its cells.
+    pub(crate) fn next_chunk(&mut self, size: usize, mut into: Vec<u8>, thorough: bool) -> Result<Option<Vec<u8>>> {
         if !self.ensure_rows_phase()? {
             return Ok(None);
         }
         let end_tag = [b"</".as_slice(), &self.parser.prefix, b"sheetData"].concat();
+        let mut len = self.buf.len() - self.start;
+        let mut want = size.max(len);
+        if into.len() < len {
+            into.resize(len, 0);
+        }
+        into[..len].copy_from_slice(&self.buf[self.start..]);
+        self.buf.clear();
+        self.start = 0;
         loop {
-            let avail = self.buf.len() - self.start;
-            if avail < size && !self.eof {
-                self.fill(size - avail)?;
-                continue;
+            if !self.eof && into.len() < want {
+                into.resize(want, 0);
             }
-            let window = &self.buf[self.start..];
-            if let Some(i) = memmem::find(window, &end_tag) {
+            while !self.eof && len < want {
+                let n = match self.source.as_mut() {
+                    Some(source) => source.read(&mut into[len..want]).map_err(|e| xml_error(&self.part, e))?,
+                    None => 0,
+                };
+                self.eof = n == 0;
+                len += n;
+            }
+            let window = &into[..len];
+            let last = memmem::rfind(window, self.row_close.needle());
+            let cut = last.map_or(0, |i| i + self.row_close.needle().len());
+            let from = if thorough { 0 } else { cut };
+            if let Some(i) = memmem::find(&window[from..], &end_tag) {
                 self.phase = Phase::Done;
-                let chunk = window[..i].to_vec();
-                self.start += i;
-                return Ok((!chunk.iter().all(u8::is_ascii_whitespace)).then_some(chunk));
+                into.truncate(from + i);
+                return Ok((!into.iter().all(u8::is_ascii_whitespace)).then_some(into));
             }
-            match memmem::rfind(window, &self.row_close) {
-                Some(i) => {
-                    let cut = i + self.row_close.len();
-                    let chunk = window[..cut].to_vec();
-                    self.start += cut;
-                    return Ok(Some(chunk));
-                }
-                None if self.eof => {
-                    self.phase = Phase::Done;
-                    return Ok(None);
-                }
-                None => {
-                    self.fill(WINDOW)?;
-                }
+            if last.is_some() {
+                self.buf.extend_from_slice(&window[cut..]);
+                into.truncate(cut);
+                return Ok(Some(into));
+            }
+            if self.eof {
+                self.phase = Phase::Done;
+                return Ok(None);
+            }
+            want += WINDOW;
+            // A row that never ends would otherwise grow the buffer forever.
+            if want > crate::zip::MAX_PART {
+                return Err(xml_error(&self.part, "a row is too big to read"));
             }
         }
     }
@@ -744,38 +1031,82 @@ impl<'wb> Rows<'wb> {
                     if rest[gt - 1] == b'/' {
                         return Ok(Some((at, at + gt + 1)));
                     }
-                    if let Some(close) = memmem::find(&rest[gt..], &self.row_close) {
-                        return Ok(Some((at, at + gt + close + self.row_close.len())));
+                    if let Some(close) = self.row_close.find(&rest[gt..]) {
+                        return Ok(Some((at, at + gt + close + self.row_close.needle().len())));
                     }
                 }
             } else if rest.len() > self.row_open.len() {
                 // Anything else at this point ends the rows (`</sheetData>`).
                 return Ok(None);
             }
-            if !self.fill(WINDOW)? {
+            if !self.fill_window()? {
                 return Ok(None);
             }
         }
     }
 }
 
-/// Splits a chunk of rows into each `<row>` element.
-pub(crate) fn split_rows<'a>(chunk: &'a [u8], prefix: &[u8]) -> impl Iterator<Item = &'a [u8]> + 'a {
+fn row_close(prefix: &[u8]) -> memmem::Finder<'static> {
+    memmem::Finder::new(&[b"</".as_slice(), prefix, b"row>"].concat()).into_owned()
+}
+
+/// The zero-based number of the last row in a chunk that ends on a whole row, if that row has one.
+pub(crate) fn last_row_number(chunk: &[u8], prefix: &[u8]) -> Option<u32> {
     let open = [b"<".as_slice(), prefix, b"row"].concat();
-    let close = [b"</".as_slice(), prefix, b"row>"].concat();
+    let mut end = chunk.len();
+    loop {
+        let at = memrchr(b'<', &chunk[..end])?;
+        if chunk[at..].starts_with(&open) && matches!(chunk.get(at + open.len()), Some(b' ' | b'>' | b'/' | b'\t' | b'\r' | b'\n')) {
+            let tag = &chunk[at..tag_end(chunk, at)?];
+            let from = memmem::find(tag, b" r=\"")? + 4;
+            return parse_u32(&tag[from..from + memchr(b'"', &tag[from..])?])?.checked_sub(1);
+        }
+        end = at;
+    }
+}
+
+/// Splits a chunk of rows into each `<row>` element, stepping over anything between them.
+pub(crate) fn split_rows<'a>(chunk: &'a [u8], prefix: &[u8]) -> impl Iterator<Item = &'a [u8]> + 'a {
+    let open = memmem::Finder::new(&[b"<".as_slice(), prefix, b"row"].concat()).into_owned();
+    let open_len = open.needle().len();
+    let close = row_close(prefix);
     let mut pos = 0;
     std::iter::from_fn(move || {
         loop {
-            let at = pos + memmem::find(&chunk[pos..], &open)?;
-            let after = chunk.get(at + open.len())?;
+            // Rows nearly always follow each other directly.
+            let at = if chunk[pos..].starts_with(open.needle()) { pos } else { pos + open.find(&chunk[pos..])? };
+            let after = chunk.get(at + open_len)?;
             if !matches!(after, b' ' | b'>' | b'/' | b'\t' | b'\r' | b'\n') {
-                pos = at + open.len();
+                pos = at + open_len;
                 continue;
             }
             let gt = tag_end(chunk, at)?;
-            let end = if chunk[gt - 1] == b'/' { gt + 1 } else { gt + memmem::find(&chunk[gt..], &close)? + close.len() };
+            let end = if chunk[gt - 1] == b'/' { gt + 1 } else { gt + close.find(&chunk[gt..])? + close.needle().len() };
             pos = end;
             return Some(&chunk[at..end]);
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_read_as_the_standard_library_reads_them() {
+        let odd = ["0", "-0", "1.", ".5", "-.5", ".", "-", "", "+5", "1e5", "1E-7", "NaN", "inf", "1.2.3", "00012", "0.1", "1_0", "--1"];
+        for text in odd {
+            assert_eq!(parse_number(text.as_bytes()).map(f64::to_bits), text.parse::<f64>().ok().map(f64::to_bits), "{text:?}");
+        }
+        // Every length and place of the point, with digits from a simple generator.
+        let mut seed = 1u64;
+        for _ in 0..200_000 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let digits = (seed >> 20).to_string();
+            let digits = &digits[..1 + (seed >> 58) as usize % digits.len().min(18)];
+            let point = (seed >> 50) as usize % (digits.len() + 1);
+            let text = format!("{}{}.{}", if seed >> 63 == 1 { "-" } else { "" }, &digits[..point], &digits[point..]);
+            assert_eq!(parse_number(text.as_bytes()).map(f64::to_bits), text.parse::<f64>().ok().map(f64::to_bits), "{text:?}");
+        }
+    }
 }

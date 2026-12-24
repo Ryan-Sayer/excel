@@ -98,6 +98,11 @@ impl<'a> Reader<'a> {
         self.pos
     }
 
+    /// Moves on past bytes the caller has read for itself.
+    pub fn advance(&mut self, n: usize) {
+        self.pos += n;
+    }
+
     /// The next event. Malformed input ends the stream rather than looping.
     pub fn next(&mut self) -> Event<'a> {
         loop {

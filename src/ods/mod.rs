@@ -90,8 +90,11 @@ pub(crate) fn read_flat(bytes: &[u8]) -> Result<OdsBook> {
 struct SheetState {
     rows: Vec<XlsRow>,
     merges: Vec<Area>,
-    /// The default cell style of each column, by name.
-    columns: Vec<Option<String>>,
+    /// The default cell style of the columns, by name, as runs: each run starts at its column and lasts
+    /// until the next (files repeat one column definition thousands of times).
+    columns: Vec<(u32, Option<String>)>,
+    /// The column the next `table-column` starts at.
+    next_col: u32,
     /// The row the next `table-row` starts at.
     row: u32,
 }
@@ -132,6 +135,15 @@ fn last_row_end(buf: &[u8]) -> Option<usize> {
         end = at;
     }
     None
+}
+
+/// The default style name of a column, from the sheet's runs of column definitions.
+fn column_style(sheet: &SheetState, col: u32) -> Option<&str> {
+    if col >= sheet.next_col {
+        return None;
+    }
+    let i = sheet.columns.partition_point(|(first, _)| *first <= col);
+    sheet.columns.get(i.checked_sub(1)?).and_then(|(_, s)| s.as_deref())
 }
 
 /// The cell being read. Attribute values are borrowed raw (still escaped) from the document, so a
@@ -352,9 +364,11 @@ impl Parser {
         let mut buf: Vec<u8> = Vec::new();
         let mut place = Place::default();
         let mut first = true;
+        // Read in small at first, doubling up to `PIECE`: a small document never pays for a big buffer.
+        let mut piece = 64 << 10;
         loop {
             let old = buf.len();
-            buf.resize(old + PIECE, 0);
+            buf.resize(old + piece, 0);
             let mut got = 0;
             while old + got < buf.len() {
                 let n = src.read(&mut buf[old + got..]).map_err(|e| Error::Zip(format!("content.xml could not be inflated: {e}")))?;
@@ -375,7 +389,8 @@ impl Parser {
                     buf.drain(..3);
                 }
             }
-            let done = got == 0 || buf.len() < old + PIECE;
+            let done = got == 0 || buf.len() < old + piece;
+            piece = (piece * 2).min(PIECE);
             let cut = if done { buf.len() } else { last_row_end(&buf).unwrap_or(0) };
             if cut > 0 {
                 self.feed(&mut place, &buf[..cut])?;
@@ -489,15 +504,20 @@ impl Parser {
                             self.data.rows.push(Vec::new());
                             self.data.merges.push(Vec::new());
                             if is_start {
-                                sheet = Some(SheetState { rows: Vec::new(), merges: Vec::new(), columns: Vec::new(), row: 0 });
+                                sheet = Some(SheetState { rows: Vec::new(), merges: Vec::new(), columns: Vec::new(), next_col: 0, row: 0 });
                             }
                         }
                         b"table-column" if sheet.is_some() => {
                             let n = count(t, b"number-columns-repeated") as usize;
                             let style = attr(t, b"default-cell-style-name");
-                            if let Some(s) = sheet.as_mut() {
-                                let room = (usize::from(MAX_COL) + 1).saturating_sub(s.columns.len());
-                                s.columns.extend(std::iter::repeat_n(style, n.min(room)));
+                            if let Some(s) = sheet.as_mut()
+                                && s.next_col <= u32::from(MAX_COL)
+                                && n > 0
+                            {
+                                if s.columns.last().is_none_or(|(_, last)| *last != style) {
+                                    s.columns.push((s.next_col, style));
+                                }
+                                s.next_col = s.next_col.saturating_add(n as u32);
                             }
                         }
                         b"table-row" if sheet.is_some() => {
@@ -663,8 +683,7 @@ impl Parser {
             return Ok(());
         }
         let own = c.style.map(crate::xml::unescape);
-        let style_name: Option<&str> =
-            own.as_deref().or(row.style.as_deref()).or_else(|| sheet.columns.get(col as usize).and_then(|s| s.as_deref()));
+        let style_name: Option<&str> = own.as_deref().or(row.style.as_deref()).or_else(|| column_style(sheet, col));
         let style = match style_name {
             None => 0,
             // Neighbouring cells nearly always share a style: skip the lookup when this one does.

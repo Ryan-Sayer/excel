@@ -2,14 +2,102 @@
 //! thread inflates and cuts the XML into runs of whole rows, the others parse them.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
-use super::rows::{RowParser, Rows, Slot, split_rows};
+use super::rows::{RowParser, Rows, Slot, last_row_number, split_rows};
 use super::{Value, Workbook};
 use crate::cell::Area;
+use crate::cell_error::CellError;
 use crate::error::{Error, Result};
 
-/// A rectangle of cells held in memory: about 20 bytes a cell (more with formulas), with text shared
+/// The cells of a grid, row by row: a kind, 64 bits of value and a style number for each. A grid of
+/// empty cells is all zeros, which the system hands out without the memory being touched.
+#[derive(Default)]
+struct Cells {
+    kinds: Vec<u8>,
+    bits: Vec<u64>,
+    styles: Vec<u32>,
+}
+
+const EMPTY: u8 = 0;
+const NUMBER: u8 = 1;
+const DATE: u8 = 2;
+const BOOL: u8 = 3;
+const SHARED: u8 = 4;
+/// Text beside the grid: the start in the high half of the bits, the length in the low half.
+const INLINE: u8 = 5;
+const ERROR: u8 = 6;
+
+fn pack(slot: Slot) -> (u8, u64) {
+    match slot {
+        Slot::Empty => (EMPTY, 0),
+        Slot::Number(n) => (NUMBER, n.to_bits()),
+        Slot::Date(n) => (DATE, n.to_bits()),
+        Slot::Bool(b) => (BOOL, b.into()),
+        Slot::Shared(i) => (SHARED, i.into()),
+        Slot::Inline(start, len) => (INLINE, u64::from(start) << 32 | u64::from(len)),
+        Slot::Error(e) => (ERROR, e as u64),
+    }
+}
+
+#[inline]
+fn unpack(kind: u8, bits: u64) -> Slot {
+    match kind {
+        EMPTY => Slot::Empty,
+        NUMBER => Slot::Number(f64::from_bits(bits)),
+        DATE => Slot::Date(f64::from_bits(bits)),
+        BOOL => Slot::Bool(bits != 0),
+        SHARED => Slot::Shared(bits as u32),
+        INLINE => Slot::Inline((bits >> 32) as u32, bits as u32),
+        _ => Slot::Error(CellError::ALL[bits as usize]),
+    }
+}
+
+impl Cells {
+    fn new(n: usize) -> Self {
+        Cells { kinds: vec![0; n], bits: vec![0; n], styles: vec![0; n] }
+    }
+
+    #[inline]
+    fn slot(&self, i: usize) -> Slot {
+        unpack(self.kinds[i], self.bits[i])
+    }
+
+    fn set(&mut self, i: usize, slot: Slot, style: u32) {
+        (self.kinds[i], self.bits[i]) = pack(slot);
+        self.styles[i] = style;
+    }
+
+    /// The part of a grid over `from` that `to` (inside it) covers.
+    fn cut(&self, from: Area, to: Area) -> Self {
+        fn copy<T: Copy>(all: &[T], from: Area, to: Area) -> Vec<T> {
+            let (w, tw) = (from.width() as usize, to.width() as usize);
+            let mut out = Vec::with_capacity(to.height() as usize * tw);
+            for r in to.first_row..=to.last_row {
+                let at = (r - from.first_row) as usize * w + (to.first_col - from.first_col) as usize;
+                out.extend_from_slice(&all[at..at + tw]);
+            }
+            out
+        }
+        Cells { kinds: copy(&self.kinds, from, to), bits: copy(&self.bits, from, to), styles: copy(&self.styles, from, to) }
+    }
+}
+
+/// The smallest area holding both.
+fn join(a: Option<Area>, b: Option<Area>) -> Option<Area> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(Area::new(
+            a.first_row.min(b.first_row),
+            a.first_col.min(b.first_col),
+            a.last_row.max(b.last_row),
+            a.last_col.max(b.last_col),
+        )),
+        (a, b) => a.or(b),
+    }
+}
+
+/// A rectangle of cells held in memory: about 13 bytes a cell (more with formulas), with text shared
 /// with the workbook. Made by [`Workbook::range`], [`Workbook::range_with_formulas`],
 /// [`Workbook::range_in`] and [`Workbook::table_range`].
 ///
@@ -39,8 +127,7 @@ use crate::error::{Error, Result};
 pub struct Range<'wb> {
     workbook: &'wb Workbook,
     area: Option<Area>,
-    slots: Vec<Slot>,
-    styles: Vec<u32>,
+    cells: Cells,
     text: String,
     formulas: Option<Vec<Option<Box<str>>>>,
 }
@@ -62,7 +149,9 @@ struct Chunk {
     unnumbered: bool,
 }
 
-const CHUNK_BYTES: usize = 2 << 20;
+const CHUNK_BYTES: usize = 1 << 19;
+/// The same for a sheet read into a list.
+const LIST_CHUNK_BYTES: usize = 2 << 20;
 
 /// The most cells a grid is made for up front from the area a sheet declares. A file that declares
 /// more (or lies about its size) is read into a list first, as before, so a wrong declaration can't
@@ -74,8 +163,7 @@ const GRID_UP_FRONT: usize = 1 << 22;
 struct Grid<'wb> {
     workbook: &'wb Workbook,
     area: Area,
-    slots: Vec<Slot>,
-    styles: Vec<u32>,
+    cells: Cells,
     text: String,
     /// The smallest area holding every cell put in so far.
     used: Option<Area>,
@@ -89,8 +177,7 @@ impl<'wb> Grid<'wb> {
         if n > GRID_UP_FRONT || chunk.cells.iter().any(|f| !area.contains(f.row, f.col)) {
             return None;
         }
-        let mut grid =
-            Grid { workbook, area, slots: vec![Slot::Empty; n], styles: vec![0; n], text: std::mem::take(&mut chunk.text), used: None };
+        let mut grid = Grid { workbook, area, cells: Cells::new(n), text: std::mem::take(&mut chunk.text), used: None };
         for f in chunk.cells.drain(..) {
             grid.set(f.row, f.col, f.style, f.slot);
         }
@@ -100,12 +187,8 @@ impl<'wb> Grid<'wb> {
     fn set(&mut self, row: u32, col: u16, style: u32, slot: Slot) {
         let a = self.area;
         let i = (row - a.first_row) as usize * a.width() as usize + (col - a.first_col) as usize;
-        self.slots[i] = slot;
-        self.styles[i] = style;
-        self.used = Some(match self.used {
-            None => Area::new(row, col, row, col),
-            Some(u) => Area::new(u.first_row.min(row), u.first_col.min(col), u.last_row.max(row), u.last_col.max(col)),
-        });
+        self.cells.set(i, slot, style);
+        self.used = join(self.used, Some(Area::new(row, col, row, col)));
     }
 
     /// Puts a cell in; false (and nothing changed) when it falls outside the grid.
@@ -123,11 +206,9 @@ impl<'wb> Grid<'wb> {
         let a = self.area;
         let w = a.width() as usize;
         chunk.text = self.text;
-        for (i, slot) in self.slots.into_iter().enumerate() {
-            if slot != Slot::Empty {
-                let (row, col) = (a.first_row + (i / w) as u32, a.first_col + (i % w) as u16);
-                chunk.cells.push(Found { row, col, style: self.styles[i], slot });
-            }
+        for i in (0..self.cells.kinds.len()).filter(|&i| self.cells.kinds[i] != EMPTY) {
+            let (row, col) = (a.first_row + (i / w) as u32, a.first_col + (i % w) as u16);
+            chunk.cells.push(Found { row, col, style: self.cells.styles[i], slot: self.cells.slot(i) });
         }
     }
 
@@ -135,22 +216,12 @@ impl<'wb> Grid<'wb> {
     /// declare a bigger area than it fills).
     fn finish(self, clipped: bool) -> Range<'wb> {
         let target = if clipped { Some(self.area) } else { self.used };
-        let (slots, styles) = match target {
-            Some(t) if t == self.area => (self.slots, self.styles),
-            None => (Vec::new(), Vec::new()),
-            Some(t) => {
-                let (w, tw) = (self.area.width() as usize, t.width() as usize);
-                let mut slots = Vec::with_capacity(t.height() as usize * tw);
-                let mut styles = Vec::with_capacity(t.height() as usize * tw);
-                for r in t.first_row..=t.last_row {
-                    let from = (r - self.area.first_row) as usize * w + (t.first_col - self.area.first_col) as usize;
-                    slots.extend_from_slice(&self.slots[from..from + tw]);
-                    styles.extend_from_slice(&self.styles[from..from + tw]);
-                }
-                (slots, styles)
-            }
+        let cells = match target {
+            Some(t) if t == self.area => self.cells,
+            None => Cells::default(),
+            Some(t) => self.cells.cut(self.area, t),
         };
-        Range { workbook: self.workbook, area: target, slots, styles, text: self.text, formulas: None }
+        Range { workbook: self.workbook, area: target, cells, text: self.text, formulas: None }
     }
 }
 
@@ -174,19 +245,200 @@ impl<'wb> Range<'wb> {
         {
             return Self::read_whole(workbook, sheet, clip);
         }
-        // No more workers than the sheet has chunks: starting a thread costs more than parsing a small
-        // sheet. A size the package misstates only changes how many threads are used.
-        let size = workbook.archive.entry(part).map_or(u64::MAX, |e| e.size);
-        let chunks = usize::try_from(size / CHUNK_BYTES as u64).unwrap_or(usize::MAX).saturating_add(1);
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16).min(chunks);
-        if formulas || threads < 2 || workbook.is_xls() || workbook.xlsb.is_some() {
+        if formulas || workbook.is_xls() || workbook.xlsb.is_some() {
             return Self::read_serial(rows, clip, formulas);
         }
-        match Self::read_parallel(rows, clip, threads)? {
-            Some(range) => Ok(range),
-            // Some row had no number, so rows must be counted in order.
-            None => Self::read_serial(workbook.rows_of_part(part)?, clip, false),
+        let entry = workbook.archive.entry(part);
+        // What the part can hold: the size the package states, which deflate caps at 1,032 times the
+        // compressed size. A size the package misstates only changes how the sheet is read.
+        let size = entry.map_or(u64::MAX, |e| e.size.min(e.compressed.saturating_mul(1032)));
+        let size = usize::try_from(size).unwrap_or(usize::MAX);
+        // No more workers than the sheet has chunks: starting a thread costs more than parsing a small sheet.
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let threads = cores.min(16).min(size / CHUNK_BYTES + 1);
+        // A part that can be inflated in pieces is, unless it turns out it can't (or anything else is
+        // wrong: the ordinary read then says what).
+        if clip.is_none()
+            && threads > 3
+            && let Some(entry) = entry
+            && let Some(pieces) = workbook.archive.pieces(entry)
+            && let Ok(Some(range)) = Self::read_grid(workbook.rows_of_part(part)?, None, threads, size, Some((entry, &pieces)))
+        {
+            return Ok(range);
         }
+        if let Ok(Some(range)) = Self::read_grid(rows, clip, threads, size, None) {
+            return Ok(range);
+        }
+        // Something about the sheet is out of the ordinary, or damaged: read it with more care, and let
+        // any error come from there.
+        let threads = cores.min(16).min(entry.map_or(usize::MAX, |e| usize::try_from(e.size).unwrap_or(usize::MAX)) / LIST_CHUNK_BYTES + 1);
+        if threads > 1
+            && let Some(range) = Self::read_parallel(workbook.rows_of_part(part)?, clip, threads)?
+        {
+            return Ok(range);
+        }
+        // Some row had no number, so rows must be counted in order.
+        Self::read_serial(workbook.rows_of_part(part)?, clip, false)
+    }
+
+    /// Reads a sheet straight into its grid, for a sheet that says what area it covers (or a clip). The
+    /// calling thread inflates and cuts the XML into runs of whole rows; as each run says which rows it
+    /// holds, the workers each fill a band of the grid that is theirs alone. With a clip, reading stops
+    /// at the clip's last row, and workers are only started once a fair part of the sheet has been read.
+    ///
+    /// `None` when the sheet is not what it says (cells outside its area, rows out of order or without
+    /// numbers, anything between rows): it must then be read another way.
+    ///
+    /// With `pieces` of the part, some of the workers inflate those, instead of the calling thread.
+    fn read_grid(
+        mut rows: Rows<'wb>,
+        clip: Option<Area>,
+        threads: usize,
+        size: usize,
+        pieces: Option<(&crate::zip::Entry, &[&[u8]])>,
+    ) -> Result<Option<Self>> {
+        let workbook = rows.workbook_ref();
+        rows.start()?;
+        let Some(area) = clip.or(rows.dimension()) else { return Ok(None) };
+        let width = area.width() as usize;
+        let n = area.height() as usize * width;
+        // The smallest cell is `<c/>`: a sheet that declares far more cells than it has bytes for is
+        // left to be read into a list, so a wrong area can't ask for a huge grid.
+        if n > GRID_UP_FRONT.max((size / 4).min(1 << 26)) {
+            return Ok(None);
+        }
+        let mut cells = Cells::new(n);
+        let prefix = rows.prefix().to_vec();
+        let filler = Filler { styles: &workbook.styles, prefix: &prefix, area, clipped: clip.is_some(), misfit: AtomicBool::new(false) };
+        let (job_tx, job_rx) = mpsc::sync_channel::<(usize, Band<'_>)>(threads * 2);
+        let job_rx = Mutex::new(job_rx);
+        let (done_tx, done_rx) = mpsc::channel::<(usize, Result<Option<Filled>>)>();
+        // Buffers go back and forth, so their memory is used again.
+        let (spare_tx, spare_rx) = mpsc::channel::<Vec<u8>>();
+        let inline_up_to = if threads < 2 {
+            usize::MAX
+        } else if clip.is_some() {
+            CHUNK_BYTES
+        } else {
+            0
+        };
+        let mut done: Vec<(usize, Result<Option<Filled>>)> = Vec::new();
+        let fits: Result<bool> = std::thread::scope(|s| {
+            // The sender must go before the scope waits for the workers, however this ends.
+            let job_tx = job_tx;
+            let mut threads = threads;
+            let mut rows = rows;
+            if let Some((entry, pieces)) = pieces {
+                let inflaters = (threads / 2).min(pieces.len());
+                threads -= inflaters;
+                let workers = (0..inflaters).map(|w| {
+                    let (tx, rx) = mpsc::sync_channel(2);
+                    s.spawn(move || {
+                        for i in (w..pieces.len()).step_by(inflaters) {
+                            if tx.send(crate::zip::inflate_piece(pieces[i], i + 1 == pieces.len())).is_err() {
+                                return;
+                            }
+                        }
+                    });
+                    rx
+                });
+                let source = crate::zip::Joined::new(workers.collect(), entry, pieces.len());
+                rows = workbook.rows_of_part(rows.part())?;
+                rows.set_source(crate::zip::PartReader::Joined(Box::new(source)));
+            }
+            let mut own_parser = RowParser::new(&workbook.styles, prefix.clone(), false);
+            let mut left = (&mut cells.kinds[..], &mut cells.bits[..], &mut cells.styles[..]);
+            let mut next_row = area.first_row;
+            // A small sheet comes in one run; the few bytes more let its end show without another read.
+            let biggest = CHUNK_BYTES.min(size.saturating_add(64));
+            let mut chunk_size = if clip.is_some() { biggest.min(1 << 16) } else { biggest };
+            let (mut seen, mut spawned) = (0usize, false);
+            for seq in 0.. {
+                if filler.misfit.load(Ordering::Relaxed) {
+                    return Ok(false);
+                }
+                let spare = spare_rx.try_recv().unwrap_or_default();
+                let Some(xml) = rows.next_chunk(chunk_size, spare, false)? else { break };
+                seen += xml.len();
+                chunk_size = (chunk_size * 2).min(biggest);
+                let Some(last) = last_row_number(&xml, &prefix) else { return Ok(false) };
+                if last > area.last_row && clip.is_none() {
+                    return Ok(false);
+                }
+                // The rows up to `last` that no earlier run has had.
+                let height = (last.min(area.last_row) + 1).saturating_sub(next_row);
+                let (kinds, bits, styles) = left;
+                let (kinds, bits, styles) = (
+                    kinds.split_at_mut(height as usize * width),
+                    bits.split_at_mut(height as usize * width),
+                    styles.split_at_mut(height as usize * width),
+                );
+                left = (kinds.1, bits.1, styles.1);
+                let band = Band { xml, first_row: next_row, last, kinds: kinds.0, bits: bits.0, styles: styles.0 };
+                next_row += height;
+                if seen <= inline_up_to {
+                    let (result, xml) = filler.fill(&mut own_parser, band);
+                    done.push((seq, result));
+                    let _ = spare_tx.send(xml);
+                } else {
+                    if !spawned {
+                        spawned = true;
+                        for _ in 0..threads - 1 {
+                            let (done_tx, spare_tx, job_rx, filler) = (done_tx.clone(), spare_tx.clone(), &job_rx, &filler);
+                            s.spawn(move || {
+                                let mut parser = RowParser::new(filler.styles, filler.prefix.to_vec(), false);
+                                loop {
+                                    let job = job_rx.lock().expect("job queue").recv();
+                                    let Ok((seq, band)) = job else { return };
+                                    let (result, xml) = filler.fill(&mut parser, band);
+                                    let _ = done_tx.send((seq, result));
+                                    let _ = spare_tx.send(xml);
+                                }
+                            });
+                        }
+                    }
+                    if job_tx.send((seq, band)).is_err() {
+                        break;
+                    }
+                }
+                if clip.is_some() && last >= area.last_row {
+                    break;
+                }
+            }
+            if pieces.is_some() {
+                rows.drain()?; // to its checksum
+            }
+            Ok(true)
+        });
+        drop((done_tx, job_rx));
+        if !fits? {
+            return Ok(None);
+        }
+        done.extend(done_rx);
+        done.sort_by_key(|(seq, _)| *seq);
+        let mut used: Option<Area> = None;
+        let mut text = String::new();
+        for (_, result) in done {
+            let Some(f) = result? else { return Ok(None) };
+            used = join(used, f.used);
+            if f.text.is_empty() {
+                continue;
+            }
+            // The band's text joins the rest: move what points into it along.
+            let base = (text.len() as u64) << 32;
+            if base > 0 {
+                let from = (f.first_row - area.first_row) as usize * width;
+                for i in from..from + f.rows as usize * width {
+                    if cells.kinds[i] == INLINE {
+                        cells.bits[i] += base;
+                    }
+                }
+                text.push_str(&f.text);
+            } else {
+                text = f.text;
+            }
+        }
+        Ok(Some(Grid { workbook, area, cells, text, used }.finish(clip.is_some())))
     }
 
     /// A sheet that was read whole when the workbook was opened (`.xls`, `.ods`, CSV): its cells are
@@ -235,8 +487,7 @@ impl<'wb> Range<'wb> {
         let mut range = Range {
             workbook,
             area,
-            slots: vec![Slot::Empty; n],
-            styles: vec![0; n],
+            cells: Cells::new(n),
             text: if whole_text { data.text.clone() } else { String::with_capacity(inline) },
             formulas: None,
         };
@@ -246,8 +497,8 @@ impl<'wb> Range<'wb> {
         for r in rows {
             for c in r.cells.iter().filter(|c| wanted(r.index, c)) {
                 let Some(i) = range.index(r.index, c.col) else { continue };
-                range.slots[i] = if whole_text { c.slot } else { keep(c.slot, &data.text, &mut range.text) };
-                range.styles[i] = c.style;
+                let slot = if whole_text { c.slot } else { keep(c.slot, &data.text, &mut range.text) };
+                range.cells.set(i, slot, c.style);
             }
         }
         Ok(range)
@@ -324,7 +575,7 @@ impl<'wb> Range<'wb> {
     fn read_parallel(mut rows: Rows<'wb>, clip: Option<Area>, threads: usize) -> Result<Option<Self>> {
         let workbook = rows.workbook_ref();
         // Find the rows first so the prefix is known before workers start.
-        let first = rows.next_chunk(CHUNK_BYTES)?;
+        let first = rows.next_chunk(LIST_CHUNK_BYTES, Vec::new(), true)?;
         let prefix = rows.prefix().to_vec();
         let styles = &workbook.styles;
         let (job_tx, job_rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(threads * 2);
@@ -352,7 +603,7 @@ impl<'wb> Range<'wb> {
                     break Ok(());
                 }
                 seq += 1;
-                next = match rows.next_chunk(CHUNK_BYTES) {
+                next = match rows.next_chunk(LIST_CHUNK_BYTES, Vec::new(), true) {
                     Ok(n) => n,
                     Err(e) => break Err(e),
                 };
@@ -407,8 +658,7 @@ impl<'wb> Range<'wb> {
         let mut range = Range {
             workbook,
             area,
-            slots: vec![Slot::Empty; n],
-            styles: vec![0; n],
+            cells: Cells::new(n),
             text: String::with_capacity(total_text),
             formulas: with_formulas.then(|| vec![None; n]),
         };
@@ -419,11 +669,11 @@ impl<'wb> Range<'wb> {
             for f in chunk.cells {
                 let formula = formulas.next().flatten();
                 let Some(i) = range.index(f.row, f.col) else { continue };
-                range.slots[i] = match f.slot {
+                let slot = match f.slot {
                     Slot::Inline(s, l) => Slot::Inline(s + base, l),
                     other => other,
                 };
-                range.styles[i] = f.style;
+                range.cells.set(i, slot, f.style);
                 if let Some(fs) = range.formulas.as_mut() {
                     fs[i] = formula;
                 }
@@ -467,7 +717,7 @@ impl<'wb> Range<'wb> {
     /// The value at a sheet position (zero-based row and column); `Value::Empty` for an empty cell or
     /// a position outside the range.
     pub fn get(&self, row: u32, col: u16) -> Value<'_> {
-        self.index(row, col).map_or(Value::Empty, |i| self.workbook.value_of(self.slots[i], &self.text))
+        self.index(row, col).map_or(Value::Empty, |i| self.workbook.value_of(self.cells.slot(i), &self.text))
     }
 
     /// The value at a position counted from the range's top-left corner: `at(0, 0)` is its first
@@ -475,7 +725,7 @@ impl<'wb> Range<'wb> {
     pub fn at(&self, row: usize, col: usize) -> Value<'_> {
         match self.area {
             Some(a) if row < a.height() as usize && col < a.width() as usize => {
-                self.workbook.value_of(self.slots[row * a.width() as usize + col], &self.text)
+                self.workbook.value_of(self.cells.slot(row * a.width() as usize + col), &self.text)
             }
             _ => Value::Empty,
         }
@@ -486,7 +736,7 @@ impl<'wb> Range<'wb> {
     /// bindings make one Python string for all of them).
     #[doc(hidden)]
     pub fn string_id(&self, row: u32, col: u16) -> Option<u32> {
-        match self.slots[self.index(row, col)?] {
+        match self.cells.slot(self.index(row, col)?) {
             Slot::Shared(i) => Some(i),
             _ => None,
         }
@@ -495,7 +745,7 @@ impl<'wb> Range<'wb> {
     /// The style number of the cell at a sheet position (0, the default style, if there is none).
     /// [`Workbook::number_format`] turns it into a number format code.
     pub fn style(&self, row: u32, col: u16) -> u32 {
-        self.index(row, col).map_or(0, |i| self.styles[i])
+        self.index(row, col).map_or(0, |i| self.cells.styles[i])
     }
 
     /// The formula at a sheet position, as the file stores it (no `=`), if the cell has one and the
@@ -510,11 +760,9 @@ impl<'wb> Range<'wb> {
     pub fn cells(&self) -> impl Iterator<Item = (u32, u16, Value<'_>)> + '_ {
         let a = self.area.unwrap_or(Area::new(0, 0, 0, 0));
         let w = self.width().max(1);
-        self.slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| **s != Slot::Empty)
-            .map(move |(i, s)| (a.first_row + (i / w) as u32, a.first_col + (i % w) as u16, self.workbook.value_of(*s, &self.text)))
+        self.cells.kinds.iter().enumerate().filter(|(_, kind)| **kind != EMPTY).map(move |(i, _)| {
+            (a.first_row + (i / w) as u32, a.first_col + (i % w) as u16, self.workbook.value_of(self.cells.slot(i), &self.text))
+        })
     }
 
     /// Each row as a vector of values, top to bottom, every row as wide as the range. Allocates a
@@ -523,6 +771,116 @@ impl<'wb> Range<'wb> {
         let w = self.width();
         (0..self.height()).map(move |r| (0..w).map(|c| self.at(r, c)).collect())
     }
+}
+
+/// A run of rows to parse, and the part of the grid its rows go in: from `first_row`, as many rows as
+/// the slices have room for. `last` is the number of the run's last row.
+struct Band<'g> {
+    xml: Vec<u8>,
+    first_row: u32,
+    last: u32,
+    kinds: &'g mut [u8],
+    bits: &'g mut [u64],
+    styles: &'g mut [u32],
+}
+
+/// What a band held.
+struct Filled {
+    first_row: u32,
+    rows: u32,
+    used: Option<Area>,
+    text: String,
+}
+
+/// What every worker filling bands of one grid shares.
+struct Filler<'a> {
+    styles: &'a super::styles::Styles,
+    prefix: &'a [u8],
+    area: Area,
+    clipped: bool,
+    /// Set once a band did not fit, so the rest of the sheet is not read for nothing.
+    misfit: AtomicBool,
+}
+
+impl Filler<'_> {
+    /// Parses a band into its part of the grid; `None` if a row or cell does not belong there. Gives the
+    /// XML's buffer back to be used again.
+    fn fill(&self, parser: &mut RowParser<'_>, mut band: Band<'_>) -> (Result<Option<Filled>>, Vec<u8>) {
+        let xml = std::mem::take(&mut band.xml);
+        let result = self.fill_from(parser, band, &xml);
+        if matches!(result, Ok(None)) {
+            self.misfit.store(true, Ordering::Relaxed);
+        }
+        (result, xml)
+    }
+
+    fn fill_from(&self, parser: &mut RowParser<'_>, band: Band<'_>, xml: &[u8]) -> Result<Option<Filled>> {
+        let area = self.area;
+        let width = area.width() as usize;
+        let rows = (band.kinds.len() / width) as u32;
+        let mut text = String::new();
+        let mut used: Option<Area> = None;
+        let mut parsed = 0;
+        let mut before: Option<u32> = None;
+        for row in split_rows(xml, self.prefix) {
+            parsed += row.len();
+            let index = parser.parse_row(row)?;
+            if parser.unnumbered || index > band.last || before.is_some_and(|b| index <= b) {
+                return Ok(None);
+            }
+            before = Some(index);
+            if self.clipped && (index < area.first_row || index > area.last_row) {
+                continue;
+            }
+            if index < band.first_row {
+                return Ok(None);
+            }
+            let start = (index - band.first_row) as usize * width;
+            let (Some(kinds), Some(bits), Some(styles)) = (
+                band.kinds.get_mut(start..start + width),
+                band.bits.get_mut(start..start + width),
+                band.styles.get_mut(start..start + width),
+            ) else {
+                return Ok(None);
+            };
+            let mut cols: Option<(u16, u16)> = None;
+            for c in parser.cells.iter().filter(|c| c.slot != Slot::Empty) {
+                if c.col < area.first_col || c.col > area.last_col {
+                    if self.clipped {
+                        continue;
+                    }
+                    return Ok(None);
+                }
+                let i = usize::from(c.col - area.first_col);
+                (kinds[i], bits[i]) = pack(keep(c.slot, &parser.text, &mut text));
+                styles[i] = c.style;
+                // Cells are in column order.
+                cols = Some((cols.map_or(c.col, |(first, _)| first), c.col));
+            }
+            if let Some((first, last)) = cols {
+                used = join(used, Some(Area::new(index, first, index, last)));
+            }
+        }
+        // Rows are all there is, bar the odd line break.
+        if parsed != xml.len() && between_rows(xml, self.prefix) {
+            return Ok(None);
+        }
+        Ok(Some(Filled { first_row: band.first_row, rows, used, text }))
+    }
+}
+
+/// True when a run of rows has anything but white space between its rows.
+fn between_rows(xml: &[u8], prefix: &[u8]) -> bool {
+    let base = xml.as_ptr() as usize;
+    let mut at = 0;
+    for row in split_rows(xml, prefix) {
+        let start = row.as_ptr() as usize - base;
+        if !xml[at..start].iter().all(u8::is_ascii_whitespace) {
+            return true;
+        }
+        at = start + row.len();
+    }
+    !xml[at..].iter().all(u8::is_ascii_whitespace)
 }
 
 fn parse_chunk(styles: &super::styles::Styles, prefix: &[u8], bytes: &[u8], clip: Option<Area>) -> Result<Chunk> {
@@ -546,4 +904,94 @@ fn parse_chunk(styles: &super::styles::Styles, prefix: &[u8], bytes: &[u8], clip
         }
     }
     Ok(chunk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zip::{Item, NewPart, write_package};
+
+    /// A workbook of one sheet with this XML for its `sheetData`, and the area it declares.
+    fn book(dimension: &str, rows: &str) -> Workbook {
+        let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let part = |name: &str, xml: String| Item::New(NewPart::whole(name, xml.into_bytes()));
+        let bytes = write_package(
+            vec![
+                part(
+                    "_rels/.rels",
+                    format!("<Relationships><Relationship Id=\"a\" Type=\"{rel}/officeDocument\" Target=\"wb.xml\"/></Relationships>"),
+                ),
+                part("wb.xml", format!("<workbook xmlns:r=\"{rel}\"><sheets><sheet name=\"S\" r:id=\"a\"/></sheets></workbook>")),
+                part(
+                    "_rels/wb.xml.rels",
+                    format!("<Relationships><Relationship Id=\"a\" Type=\"{rel}/worksheet\" Target=\"s.xml\"/></Relationships>"),
+                ),
+                part("s.xml", format!("<worksheet>{dimension}<sheetData>{rows}</sheetData></worksheet>")),
+            ],
+            6,
+            None,
+        );
+        Workbook::from_bytes(bytes.unwrap()).unwrap()
+    }
+
+    fn numbered(rows: std::ops::Range<u32>) -> String {
+        rows.map(|r| format!("<row r=\"{0}\"><c r=\"A{0}\"><v>{0}</v></c><c r=\"C{0}\" t=\"str\"><v>text {0}</v></c></row>", r + 1))
+            .collect()
+    }
+
+    /// The grid holds what `rows` gives.
+    fn check(book: &Workbook) {
+        let range = book.range("S").unwrap();
+        let mut rows = book.rows("S").unwrap();
+        let mut cells = Vec::new();
+        while let Some(row) = rows.next_row().unwrap() {
+            cells.extend(row.cells().filter(|c| c.value != Value::Empty).map(|c| (row.index, c.col, format!("{:?}", c.value))));
+        }
+        assert_eq!(range.cells().map(|(r, c, v)| (r, c, format!("{v:?}"))).collect::<Vec<_>>(), cells);
+    }
+
+    #[test]
+    fn sheets_that_declare_the_wrong_area_or_none() {
+        // Big enough for several runs of rows, and for the workers to start.
+        for n in [3, 60_000] {
+            let rows = numbered(0..n);
+            for dimension in ["", "<dimension ref=\"A1\"/>", "<dimension ref=\"A1:XFD1048576\"/>", "<dimension ref=\"A1:C99999\"/>"] {
+                let b = book(dimension, &rows);
+                check(&b);
+                assert_eq!(b.range("S").unwrap().area(), Some(Area::new(0, 0, n - 1, 2)));
+            }
+        }
+    }
+
+    #[test]
+    fn rows_without_numbers_and_rows_out_of_order() {
+        let tail = "<row><c><v>7</v></c></row>";
+        for n in [3, 60_000] {
+            let b = book("<dimension ref=\"A1:C70000\"/>", &(numbered(0..n) + tail));
+            check(&b);
+            assert_eq!(b.range("S").unwrap().get(n, 0), Value::Number(7.0));
+            let b = book("<dimension ref=\"A1:C70000\"/>", &(numbered(10..n + 10) + &numbered(0..5)));
+            assert_eq!(b.range("S").unwrap().get(4, 0), Value::Number(5.0));
+        }
+    }
+
+    #[test]
+    fn a_block_is_read_without_the_rows_below_it() {
+        // The last row is damaged: reading the block never gets there.
+        let rows = numbered(0..60_000) + "<row r=\"60001\"><c><v>1</row>";
+        let b = book("<dimension ref=\"A1:C60001\"/>", &rows);
+        let range = b.range_in("S", Area::new(1, 1, 2, 4)).unwrap();
+        assert_eq!(range.area(), Some(Area::new(1, 1, 2, 4)));
+        assert_eq!(range.cells().collect::<Vec<_>>(), [(1, 2, Value::Text("text 2")), (2, 2, Value::Text("text 3"))]);
+        assert!(b.range("S").is_err());
+    }
+
+    #[test]
+    fn a_sheet_inflated_in_pieces() {
+        let b = book("<dimension ref=\"A1:C60000\"/>", &numbered(0..60_000));
+        let entry = b.archive.entry("s.xml").unwrap();
+        // `write_package` compresses a big part in pieces of 1 MB.
+        assert!(b.archive.pieces(entry).unwrap().len() > 2);
+        check(&b);
+    }
 }

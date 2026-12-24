@@ -178,6 +178,9 @@ impl Archive {
 
     pub fn read_entry(&self, entry: &Entry) -> Result<Vec<u8>> {
         let raw = self.raw(entry)?;
+        if let Some(whole) = self.pieces(entry).and_then(|pieces| inflate_apart(entry, &pieces)) {
+            return Ok(whole);
+        }
         match entry.method {
             0 => Ok(raw.to_vec()),
             8 => {
@@ -209,6 +212,38 @@ impl Archive {
         }
     }
 
+    /// A part's compressed bytes cut where the compressor started afresh, so the pieces can be inflated
+    /// at the same time. This crate's writer leaves such places in every big part (see [`deflate`]);
+    /// most programs leave none, and then this is `None`.
+    ///
+    /// The cuts are only likely ones: the marks looked for can turn up by chance. Whoever inflates the
+    /// pieces must check the result against the part's checksum ([`Entry::crc`]), and read the part the
+    /// ordinary way if it is wrong.
+    pub fn pieces(&self, entry: &Entry) -> Option<Vec<&[u8]>> {
+        // An empty stored block, which ends every flush.
+        const MARK: &[u8] = &[0, 0, 0xFF, 0xFF];
+        // A part with marks has one early on; one without is not searched to its end.
+        const LOOK: usize = 1 << 20;
+        if entry.method != 8 || entry.compressed < 1 << 17 || entry.size > MAX_PART as u64 {
+            return None;
+        }
+        let raw = self.raw(entry).ok()?;
+        let mark = memchr::memmem::Finder::new(MARK);
+        mark.find(&raw[..raw.len().min(LOOK)])?;
+        let mut pieces = Vec::new();
+        let mut from = 0;
+        for at in mark.find_iter(raw) {
+            let end = at + MARK.len();
+            // Tiny pieces stay with the one after.
+            if end - from >= 1 << 14 && end < raw.len() {
+                pieces.push(&raw[from..end]);
+                from = end;
+            }
+        }
+        pieces.push(&raw[from..]);
+        (pieces.len() > 2).then_some(pieces)
+    }
+
     /// A reader that inflates a part as it is read, so a huge sheet never sits in memory whole.
     pub fn stream(&self, name: &str) -> Result<PartReader<'_>> {
         let entry = self.entry(name).ok_or_else(|| Error::MissingPart(name.to_string()))?;
@@ -221,6 +256,111 @@ impl Archive {
     }
 }
 
+/// Inflates one of [`Archive::pieces`], with its checksum. `None` if it is not a piece after all.
+pub(crate) fn inflate_piece(raw: &[u8], last: bool) -> Option<(Vec<u8>, crc32fast::Hasher)> {
+    let mut out = Vec::with_capacity(raw.len() * 10);
+    let mut inflater = Decompress::new(false);
+    loop {
+        if out.len() == out.capacity() {
+            out.reserve(out.capacity().max(1 << 16));
+        }
+        let done = inflater.total_in() as usize;
+        let status = inflater.decompress_vec(&raw[done..], &mut out, FlushDecompress::None).ok()?;
+        let all_in = inflater.total_in() as usize == raw.len();
+        if status == Status::StreamEnd {
+            if !last {
+                return None;
+            }
+            break;
+        }
+        if all_in && out.len() < out.capacity() {
+            if last {
+                return None; // it must end the stream
+            }
+            break;
+        }
+    }
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&out);
+    Some((out, crc))
+}
+
+/// A whole part from its pieces, inflated on every core, or `None` if they don't add up to it.
+fn inflate_apart(entry: &Entry, pieces: &[&[u8]]) -> Option<Vec<u8>> {
+    let parts = par_map(pieces.len(), |i| inflate_piece(pieces[i], i + 1 == pieces.len()));
+    let parts: Vec<_> = parts.into_iter().collect::<Option<_>>()?;
+    let mut check = Check::default();
+    for (bytes, crc) in &parts {
+        check.add(bytes.len(), crc);
+    }
+    if !check.passes(entry) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(check.size as usize);
+    for (bytes, _) in parts {
+        out.extend_from_slice(&bytes);
+    }
+    Some(out)
+}
+
+/// The size and checksum of pieces put one after another.
+#[derive(Default)]
+struct Check {
+    size: u64,
+    crc: crc32fast::Hasher,
+}
+
+impl Check {
+    fn add(&mut self, len: usize, crc: &crc32fast::Hasher) {
+        self.size += len as u64;
+        self.crc.combine(crc);
+    }
+
+    fn passes(&self, entry: &Entry) -> bool {
+        self.size == entry.size && self.crc.clone().finalize() == entry.crc
+    }
+}
+
+/// A piece inflated by a worker, or `None` when it was not one.
+pub(crate) type Inflated = Option<(Vec<u8>, crc32fast::Hasher)>;
+
+/// Reads a part whose pieces are inflated by other threads: piece `i` comes from worker `i % n`, so
+/// taking turns gives them in order. An error if they turn out not to add up to the part.
+pub(crate) struct Joined {
+    workers: Vec<std::sync::mpsc::Receiver<Inflated>>,
+    entry: Entry,
+    pieces: usize,
+    next: usize,
+    piece: Vec<u8>,
+    at: usize,
+    check: Check,
+}
+
+impl Joined {
+    pub fn new(workers: Vec<std::sync::mpsc::Receiver<Inflated>>, entry: &Entry, pieces: usize) -> Self {
+        Joined { workers, entry: entry.clone(), pieces, next: 0, piece: Vec::new(), at: 0, check: Check::default() }
+    }
+}
+
+impl Read for Joined {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let wrong = || std::io::Error::other("the pieces do not make up the part");
+        while self.at == self.piece.len() {
+            if self.next == self.pieces {
+                return if self.check.passes(&self.entry) { Ok(0) } else { Err(wrong()) };
+            }
+            let (piece, crc) = self.workers[self.next % self.workers.len()].recv().ok().flatten().ok_or_else(wrong)?;
+            self.check.add(piece.len(), &crc);
+            (self.piece, self.at) = (piece, 0);
+            self.next += 1;
+        }
+        let n = buf.len().min(self.piece.len() - self.at);
+        buf[..n].copy_from_slice(&self.piece[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
 fn utf16_to_utf8(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> Vec<u8> {
     let units = bytes.as_chunks::<2>().0.iter().map(|c| unit(*c));
     char::decode_utf16(units).map(|c| c.unwrap_or('\u{FFFD}')).collect::<String>().into_bytes()
@@ -230,6 +370,7 @@ fn utf16_to_utf8(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> Vec<u8> {
 pub(crate) enum PartReader<'a> {
     Stored(&'a [u8]),
     Deflated(Box<flate2::bufread::DeflateDecoder<&'a [u8]>>),
+    Joined(Box<Joined>),
 }
 
 impl Read for PartReader<'_> {
@@ -237,6 +378,7 @@ impl Read for PartReader<'_> {
         match self {
             PartReader::Stored(s) => s.read(buf),
             PartReader::Deflated(d) => d.read(buf),
+            PartReader::Joined(j) => j.read(buf),
         }
     }
 }
@@ -266,7 +408,7 @@ pub(crate) struct Deflated {
 pub(crate) fn deflate_piece(bytes: &[u8], level: u32) -> Deflated {
     let mut crc = crc32fast::Hasher::new();
     crc.update(bytes);
-    Deflated { crc, size: bytes.len() as u64, data: deflate(bytes, level, false) }
+    Deflated { crc, size: bytes.len() as u64, data: deflate(&mut Compress::new(Compression::new(level), false), bytes, false) }
 }
 
 impl NewPart {
@@ -285,10 +427,10 @@ pub(crate) enum Item<'a> {
 /// Splits chunks bigger than this so one big part still uses every core.
 const CHUNK: usize = 1 << 20;
 
-fn deflate(input: &[u8], level: u32, last: bool) -> Vec<u8> {
+fn deflate(c: &mut Compress, input: &[u8], last: bool) -> Vec<u8> {
     // Every chunk but the last ends on a full flush: it is byte-aligned and needs no history, so the
     // chunks, compressed separately, join into one valid stream (the way pigz does it).
-    let mut c = Compress::new(Compression::new(level), false);
+    c.reset();
     let mut out = Vec::with_capacity(input.len() / 3 + 128);
     let flush = if last { FlushCompress::Finish } else { FlushCompress::Full };
     loop {
@@ -308,9 +450,15 @@ fn deflate(input: &[u8], level: u32, last: bool) -> Vec<u8> {
 
 /// Runs `f` over `0..n` on every core and returns the results in order.
 pub(crate) fn par_map<R: Send>(n: usize, f: impl Fn(usize) -> R + Sync) -> Vec<R> {
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(n.max(1));
+    par_map_with(n, usize::MAX, || (), |(), i| f(i))
+}
+
+/// [`par_map`] on at most `most` threads, each with something of its own to use for every item.
+fn par_map_with<S, R: Send>(n: usize, most: usize, own: impl Fn() -> S + Sync, f: impl Fn(&mut S, usize) -> R + Sync) -> Vec<R> {
+    let threads = if n < 2 || most < 2 { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(n).min(most) };
     if threads <= 1 {
-        return (0..n).map(f).collect();
+        let mut mine = own();
+        return (0..n).map(|i| f(&mut mine, i)).collect();
     }
     let next = AtomicUsize::new(0);
     let mut results: Vec<(usize, R)> = std::thread::scope(|s| {
@@ -318,12 +466,13 @@ pub(crate) fn par_map<R: Send>(n: usize, f: impl Fn(usize) -> R + Sync) -> Vec<R
             .map(|_| {
                 s.spawn(|| {
                     let mut mine = Vec::new();
+                    let mut state = own();
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         if i >= n {
                             return mine;
                         }
-                        mine.push((i, f(i)));
+                        mine.push((i, f(&mut state, i)));
                     }
                 })
             })
@@ -380,11 +529,14 @@ fn pack_all<'a>(parts: &[&'a NewPart], level: u32) -> Vec<Packed<'a>> {
         }
         slots.push(mine);
     }
-    let mut done: Vec<Option<Deflated>> = par_map(tasks.len(), |t| {
+    // Starting a thread costs about as much as compressing this many bytes.
+    let most = tasks.iter().map(|(piece, _)| piece.len()).sum::<usize>() / (1 << 15) + 1;
+    let compressor = || Compress::new(Compression::new(level), false);
+    let mut done: Vec<Option<Deflated>> = par_map_with(tasks.len(), most, compressor, |c, t| {
         let (piece, last) = tasks[t];
         let mut crc = crc32fast::Hasher::new();
         crc.update(piece);
-        Some(Deflated { crc, size: piece.len() as u64, data: deflate(piece, level, last) })
+        Some(Deflated { crc, size: piece.len() as u64, data: deflate(c, piece, last) })
     });
     slots
         .into_iter()
@@ -551,6 +703,17 @@ mod tests {
         let mut crc = crc32fast::Hasher::new();
         crc.update(&text);
         assert_eq!(archive.entry("big.xml").unwrap().crc, crc.finalize());
+
+        // The part is inflated in pieces; pieces that don't add up to it are not taken for it.
+        let entry = archive.entry("big.xml").unwrap();
+        let pieces = archive.pieces(entry).unwrap();
+        assert!(pieces.len() > 50);
+        assert_eq!(inflate_apart(entry, &pieces).as_deref(), Some(&text[..]));
+        assert!(inflate_apart(entry, &pieces[1..]).is_none());
+        assert!(inflate_apart(&Entry { crc: entry.crc ^ 1, ..entry.clone() }, &pieces).is_none());
+        // A cut in the wrong place, as a mark that turned up by chance would make.
+        let raw = archive.raw(entry).unwrap();
+        assert!(inflate_apart(entry, &[&raw[..raw.len() / 2], &raw[raw.len() / 2..]]).is_none());
 
         // Copying keeps the bytes exactly.
         let again = write_package(archive.entries().iter().map(|e| Item::Copy(&archive, e)).collect(), 6, None).unwrap();

@@ -1,0 +1,26 @@
+[package]
+name = "excel-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Times excel next to the related crates on made-up workbooks. Its own workspace, so none of them is ever a dependency of excel."
+
+[workspace]
+
+[dependencies]
+excel = { path = ".." }
+calamine = { optional = true, version = "0.40.0" }
+umya-spreadsheet = { optional = true, version = "3.1.1" }
+rust_xlsxwriter = { version = "0.107.0", features = ["ryu", "zlib"] }
+office_oxide = { optional = true, version = "0.1.17" }
+
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
+
+[features]
+# The crates excel is timed against. Without them only excel is timed, and building is much quicker.
+default = ["rivals"]
+rivals = ["dep:calamine", "dep:umya-spreadsheet", "dep:office_oxide"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

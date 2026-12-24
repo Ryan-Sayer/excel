@@ -37,8 +37,11 @@ copied unless you copy it.
 
 [`Workbook::range`](crate::Workbook::range) reads a whole sheet into a grid. For a values-only
 read of an `.xlsx` it uses every core (up to 16): one thread inflates the XML and cuts it into runs of
-whole rows of about 2 MiB, and the other threads parse those runs at the same time. The results are
-put back in order, so you get the same grid as a single-threaded read would give.
+whole rows of about 512 KiB, and the other threads parse those runs at the same time, each straight into
+its own part of the grid. You get the same grid as a single-threaded read would give. A sheet this crate
+wrote can also be inflated by several threads at once, because the writer compresses it in pieces that
+can be read apart; most other programs compress a sheet in one go. A small sheet is read on the calling
+thread alone.
 
 The reader falls back to a single thread when:
 
@@ -47,7 +50,7 @@ The reader falls back to a single thread when:
 - the file is an `.xls` or XML Spreadsheet 2003 file (those are read whole when opened);
 - some row in the sheet has no row number, so rows must be counted in order.
 
-The grid is **about 20 bytes for every cell in the used area**, empty or not (16 for the value and
+The grid is **about 13 bytes for every cell in the used area**, empty or not (9 for the value and
 4 for the style), plus the text of cells that hold their own text. With formulas it is 16 bytes more
 for each cell. Text that comes from the shared strings table is not copied: it points into it.
 
@@ -67,8 +70,9 @@ part that matters.
 ### `range_in`: only the part you want
 
 [`Workbook::range_in`](crate::Workbook::range_in) holds only the cells inside the area you give, so
-its memory is the size of that area, not the sheet. The sheet's XML is still read and scanned to find
-the rows, so it saves memory more than time.
+its memory is the size of that area, not the sheet. Reading stops at the area's last row, so a block near
+the top of a huge sheet costs little; for one further down, the rows above it are still read to get
+there. What is below the block is not looked at, so damage there goes unnoticed.
 
 ### Choosing
 

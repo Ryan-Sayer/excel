@@ -7,6 +7,17 @@ bumps the minor number).
 
 ## [Unreleased]
 
+### Changed
+
+- **Reading `.xlsx`:** a sheet is parsed straight into its grid, a big shared string table is read by
+  several threads, and a sheet compressed in pieces (as this crate writes them) is inflated by several
+  threads. Small workbooks take smaller buffers and fewer threads. What is read is the same.
+- **`Range`** takes about 13 bytes a cell instead of 20.
+- **`range_in`** stops at the last row of the area on big sheets too, as it did on small ones, so damage
+  further down a sheet no longer makes it fail.
+- **Writer and editor:** less work for each part and each untouched row. Files come out byte for byte as
+  before.
+
 ### Fixed
 
 - **Editor:** appending to a table now takes over blank rows saved under it (a row with only a height, or

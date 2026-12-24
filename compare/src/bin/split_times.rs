@@ -15,7 +15,8 @@ fn main() {
     let sheet = args.get(1).map(String::as_str).unwrap_or("Data");
     let (mut eo, mut er, mut co, mut cr) = (vec![], vec![], vec![], vec![]);
     let mut cells = (0, 0);
-    for _ in 0..7 {
+    let runs: usize = std::env::var("RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+    for _ in 0..runs {
         let t = Instant::now();
         let book = excel::Workbook::open(path).unwrap();
         eo.push(t.elapsed().as_secs_f64() * 1e3);
@@ -31,6 +32,6 @@ fn main() {
         cr.push(t.elapsed().as_secs_f64() * 1e3);
         cells.1 = r.used_cells().count();
     }
-    println!("excel    open {:7.1} ms  range {:7.1} ms  cells {}", med(eo), med(er), cells.0);
-    println!("calamine open {:7.1} ms  range {:7.1} ms  cells {}", med(co), med(cr), cells.1);
+    println!("excel    open {:9.4} ms  range {:9.4} ms  cells {}", med(eo), med(er), cells.0);
+    println!("calamine open {:9.4} ms  range {:9.4} ms  cells {}", med(co), med(cr), cells.1);
 }

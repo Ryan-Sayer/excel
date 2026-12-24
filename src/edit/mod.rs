@@ -1252,6 +1252,17 @@ struct RowSpan {
     end: usize,
 }
 
+/// The zero-based number of a row whose tag goes on ` r="12"`, as nearly every one does.
+fn plain_row_number(after_name: &[u8]) -> Option<u32> {
+    let rest = after_name.strip_prefix(b" r=\"")?;
+    let len = rest.iter().take(8).position(|&b| b == b'"')?;
+    let mut n = 0u32;
+    for &b in &rest[..len] {
+        n = n * 10 + u32::from(b.is_ascii_digit().then_some(b - b'0')?);
+    }
+    n.checked_sub(1)
+}
+
 impl RowIndex {
     fn build(xml: &[u8]) -> Result<Self> {
         let bad = |m: &str| crate::error::xml_error("worksheet", m);
@@ -1277,15 +1288,17 @@ impl RowIndex {
             .collect();
         for (k, &s) in starts.iter().enumerate() {
             let end = starts.get(k + 1).copied().unwrap_or(body.len());
-            let tag_end = s + memchr::memchr(b'>', &body[s..]).unwrap_or(0);
-            let mut r = Reader::new(&body[s..=tag_end.min(body.len() - 1)]);
-            let number = match r.next() {
-                Event::Start(t) | Event::Empty(t) => {
-                    t.attr(b"r").and_then(|v| std::str::from_utf8(v).ok()?.parse::<u32>().ok()).and_then(|n| n.checked_sub(1))
+            let number = plain_row_number(&body[s + row_open.len()..]).or_else(|| {
+                let tag_end = s + memchr::memchr(b'>', &body[s..]).unwrap_or(0);
+                let mut r = Reader::new(&body[s..=tag_end.min(body.len() - 1)]);
+                match r.next() {
+                    Event::Start(t) | Event::Empty(t) => {
+                        t.attr(b"r").and_then(|v| std::str::from_utf8(v).ok()?.parse::<u32>().ok()).and_then(|n| n.checked_sub(1))
+                    }
+                    _ => None,
                 }
-                _ => None,
-            }
-            .unwrap_or(next);
+            });
+            let number = number.unwrap_or(next);
             next = number.saturating_add(1);
             rows.push(RowSpan { number, start: data_start + s, end: data_start + end });
         }

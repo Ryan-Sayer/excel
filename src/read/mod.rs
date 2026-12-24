@@ -651,7 +651,8 @@ impl Workbook {
         if self.xlsb.is_some() {
             return Ok(Rows::xlsb(self, part.to_string(), self.archive.stream(part)?));
         }
-        Ok(Rows::new(self, part.to_string(), self.archive.stream(part)?))
+        let size = self.archive.entry(part).map_or(u64::MAX, |e| e.size);
+        Ok(Rows::new(self, part.to_string(), self.archive.stream(part)?, size))
     }
 
     fn worksheet_part(&self, sheet: &str) -> Result<String> {
@@ -664,7 +665,7 @@ impl Workbook {
 
     /// Reads a whole sheet into a [`Range`]: a grid covering every cell that holds something.
     ///
-    /// For an `.xlsx` this reads on every core. The grid costs about 20 bytes a cell over the used
+    /// For an `.xlsx` this reads on every core. The grid costs about 13 bytes a cell over the used
     /// area; for a sheet too big for that, use [`rows`](Workbook::rows) or
     /// [`range_in`](Workbook::range_in). Formulas are not read; see
     /// [`range_with_formulas`](Workbook::range_with_formulas).
@@ -721,8 +722,8 @@ impl Workbook {
     }
 
     /// Reads the cells inside `area` of a sheet into a grid covering exactly that area, even where the
-    /// sheet is empty. Rows outside it are skipped as they're read, so it holds only the area in
-    /// memory. Positions stay in sheet coordinates: `range.get(row, col)` takes the same numbers as for
+    /// sheet is empty. Rows above it are skipped as they're read and reading stops at its last row, so it
+    /// holds only the area in memory. Positions stay in sheet coordinates: `range.get(row, col)` takes the same numbers as for
     /// the whole sheet.
     ///
     /// The first row of the area is the first row of the range, so a range you want to

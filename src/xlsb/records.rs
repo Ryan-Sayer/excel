@@ -22,6 +22,9 @@ pub(super) struct Records<R> {
     start: usize,
     end: usize,
     eof: bool,
+    /// How much to read in next: small at first (a small part never pays for a big window), doubling
+    /// up to `CHUNK`.
+    grow: usize,
 }
 
 /// Less room than this at the end of the window, and the unread bytes move to the front first.
@@ -29,7 +32,7 @@ const MIN_ROOM: usize = 1 << 16;
 
 impl<R: Read> Records<R> {
     pub fn new(src: R) -> Self {
-        Records { src, buf: Vec::new(), start: 0, end: 0, eof: false }
+        Records { src, buf: Vec::new(), start: 0, end: 0, eof: false, grow: 16 << 10 }
     }
 
     /// Makes sure `n` unread bytes are in the window; false if the part ends first. The buffer is
@@ -40,16 +43,17 @@ impl<R: Read> Records<R> {
                 return Ok(false);
             }
             let want = n - (self.end - self.start);
-            if self.buf.len() - self.end < want.max(MIN_ROOM) {
+            if self.buf.len() - self.end < want.max(MIN_ROOM.min(self.grow)) {
                 if self.start > 0 {
                     self.buf.copy_within(self.start..self.end, 0);
                     self.end -= self.start;
                     self.start = 0;
                 }
-                let room = self.end + want.max(CHUNK);
+                let room = self.end + want.max(self.grow);
                 if self.buf.len() < room {
                     self.buf.resize(room, 0);
                 }
+                self.grow = (self.grow * 2).min(CHUNK);
             }
             let got = self.src.read(&mut self.buf[self.end..]).map_err(|e| Error::Zip(format!("a sheet could not be inflated: {e}")))?;
             self.end += got;
